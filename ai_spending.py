@@ -110,7 +110,10 @@ class Spending:
 
 
 class MeteredAPI(OpenAITransport):
-    def __init__(self, spending, scope, *, upstream=None):
+    def __init__(self, spending, scope, *, upstream=None, model=ASTRA):
+        if model not in {ASTRA, "gpt-6.2-astra"}:
+            raise ValueError("Unpriced model")
+        self.model = model
         self.spending, self.scope = spending, scope
         self.upstream = upstream or OpenAITransport()
 
@@ -121,8 +124,8 @@ class MeteredAPI(OpenAITransport):
         # unknown models can bypass the model-only accounting policy.
         allowed = {'model','input','instructions','tools','tool_choice','parallel_tool_calls',
                    'reasoning','include','max_output_tokens','store','service_tier'}
-        if (not isinstance(payload,dict) or set(payload)-allowed or payload.get('model') != ASTRA
-                or len(json.dumps(payload)) > 900_000
+        if (not isinstance(payload,dict) or set(payload)-allowed or payload.get('model') != self.model
+                or len(json.dumps(payload)) > (12_000_000 if self.model == "gpt-6.2-astra" else 900_000)
                 or any(t.get('type')!='function' for t in payload.get('tools',[]))):
             raise BudgetError('budget_pricing')
         output = payload.get('max_output_tokens',MAX_OUTPUT)
@@ -142,7 +145,10 @@ class MeteredAPI(OpenAITransport):
             data = await asyncio.wait_for(self.upstream.json('POST','/responses',payload=request),timeout=95)
             usage = data.get('usage') or {}
             incoming, outgoing = usage.get('input_tokens'), usage.get('output_tokens')
-            if (data.get('model') != ASTRA or data.get('service_tier') != 'default'
+            actual_model = data.get('model') or ''
+            model_matches = actual_model == self.model or (
+                self.model == 'gpt-6.2-astra' and actual_model.startswith(self.model + '-20'))
+            if (not model_matches or data.get('service_tier') != 'default'
                     or type(incoming) is not int or not 0 <= incoming <= bound
                     or type(outgoing) is not int or not 0 <= outgoing <= output):
                 raise BudgetError('budget_uncertain')

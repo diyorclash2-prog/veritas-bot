@@ -43,6 +43,8 @@ def section(kind):
 
 
 def register_navigation(app, namespace):
+    from private_assistant import register_private_assistant
+    register_private_assistant(app, namespace)
     state = namespace['STATE']
 
     async def text_menu(update, context):
