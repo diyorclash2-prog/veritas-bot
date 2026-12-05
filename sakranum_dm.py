@@ -2,12 +2,13 @@
 import asyncio
 from contextlib import closing
 from datetime import datetime, timezone
-import io
+from telegram import ReplyParameters
+from telegram.ext import (ApplicationHandlerStop, BusinessConnectionHandler,
+                          BusinessMessagesDeletedHandler, MessageHandler, filters)
 import json
 import logging
 import os
 import re
-import time
 
 LOG = logging.getLogger(__name__)
 FRESH_SECONDS = 180
@@ -40,131 +41,131 @@ def explicit_stop(text):
 
 def register_dm(app, ns, ids, api, model, rules, file_tool, render_file):
     owner = os.getenv('SAKRANUM_DM_OWNER', '').strip().lstrip('@').casefold()
-    username = os.getenv('SAKRANUM_DM_PEER', '').strip().lstrip('@')
+    username = os.getenv('SAKRANUM_DM_PEER', '').strip().lstrip('@').casefold()
     if not owner or not username or not app.job_queue:
         return
-    from telethon import TelegramClient, errors
-    from telethon.sessions import StringSession
-
-    client = None
-    peer = None
-    retry_at = 0.0
-    initialized = False
     with closing(ns['db']()) as conn, conn:
-        conn.execute('CREATE TABLE IF NOT EXISTS sakranum_dm_state '
-                     '(uid INTEGER PRIMARY KEY, last_id INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0)')
-    async def open_peer():
-        nonlocal client, peer
-        if client is None:
-            client = TelegramClient(StringSession(ns['TG_SESSION']), ns['TG_API_ID'], ns['TG_API_HASH'],
-                                    receive_updates=False, flood_sleep_threshold=0, request_retries=1)
-        if not client.is_connected():
-            await client.connect()
-            peer = None
-        if peer is None:
-            me = await client.get_me()
-            if (not me or me.bot or (me.username or '').casefold() != owner
-                    or me.id not in ns['SUPER_OWNERS']):
-                raise PermissionError('owner_mismatch')
-            candidate = await client.get_input_entity(username)
-            if getattr(candidate, 'user_id', None) not in ids:
-                raise PermissionError('peer_mismatch')
-            peer = candidate
-        return peer
+        conn.execute('CREATE TABLE IF NOT EXISTS sakranum_business_chat '
+                     '(cid TEXT, uid INTEGER, last_id INTEGER, pending INTEGER, paused INTEGER DEFAULT 0, '
+                     'PRIMARY KEY(cid, uid))')
+        conn.execute('CREATE TABLE IF NOT EXISTS sakranum_business_turn '
+                     '(cid TEXT, uid INTEGER, mid INTEGER, question TEXT, answer TEXT, PRIMARY KEY(cid,uid,mid))')
 
-    def advance(uid, mid, pause=False):
+    def authorized(link):
+        return (link.is_enabled and (link.user.username or '').casefold() == owner
+                and link.rights and link.rights.can_reply)
+
+    async def connection_changed(update, ctx):
+        link = update.business_connection
+        if (link.user.username or '').casefold() == owner:
+            LOG.info('SAKRANUM_BUSINESS connection reply_enabled=%s', bool(authorized(link)))
+        raise ApplicationHandlerStop
+
+    def fresh(msg):
+        return (datetime.now(timezone.utc) - msg.date).total_seconds() < FRESH_SECONDS
+
+    def finish(msg, pause=False):
         with closing(ns['db']()) as conn, conn:
-            row = conn.execute('UPDATE sakranum_dm_state SET last_id=?, paused=? '
-                               'WHERE uid=? AND last_id<? AND paused=0', (mid, int(pause), uid, mid))
-            return row.rowcount == 1
+            return conn.execute('UPDATE sakranum_business_chat SET pending=0,paused=? '
+                                'WHERE cid=? AND uid=? AND last_id=? AND pending=1 AND paused=0',
+                                (int(pause),msg.business_connection_id,msg.chat.id,msg.message_id)).rowcount == 1
 
-    async def check(ctx):
-        nonlocal retry_at, initialized
-        if time.monotonic() < retry_at:
+    async def deliver(ctx):
+        msg = ctx.job.data
+        cid, uid, mid = msg.business_connection_id, msg.chat.id, msg.message_id
+        key = (cid, uid)
+        with closing(ns['db']()) as conn:
+            pending = conn.execute('SELECT last_id,pending,paused FROM sakranum_business_chat '
+                                   'WHERE cid=? AND uid=?', key).fetchone()
+            history = conn.execute('SELECT question,answer FROM sakranum_business_turn '
+                                   'WHERE cid=? AND uid=? ORDER BY mid DESC LIMIT 8', key).fetchall()
+        if not pending or tuple(pending) != (mid, 1, 0) or not fresh(msg):
             return
+        context = []
+        for question, answer in reversed(history):
+            context.extend([{'role':'user','content':question}, {'role':'assistant','content':answer}])
+        context.append({'role':'user','content':msg.text})
         try:
-            target = await open_peer()
-            uid = target.user_id
-            with closing(ns['db']()) as conn:
-                row = conn.execute('SELECT last_id,paused FROM sakranum_dm_state WHERE uid=?', (uid,)).fetchone()
-            if row and row[1]:
-                return
-            recent = await client.get_messages(target, limit=16)
-            if not recent:
-                return
-            newest = recent[0]
-            if not row:
-                # An existing conversation starts at the current position, without replaying old messages.
-                with closing(ns['db']()) as conn, conn:
-                    conn.execute('INSERT OR IGNORE INTO sakranum_dm_state(uid,last_id) VALUES(?,?)', (uid,newest.id))
-                LOG.info('SAKRANUM_DM ready; baseline saved')
-                initialized = True
-                return
-            if not initialized:
-                LOG.info('SAKRANUM_DM ready; cursor restored')
-                initialized = True
-            if newest.id <= row[0]:
-                return
-            pending = [m for m in reversed(recent) if m.id > row[0] and not m.out and m.sender_id == uid]
-            if any(explicit_stop(m.raw_text or '') for m in pending):
-                advance(uid, newest.id, True)
-                return
-            if (not pending or newest.out or newest.sender_id != uid or
-                    (datetime.now(timezone.utc) - newest.date).total_seconds() >= FRESH_SECONDS):
-                advance(uid, newest.id)
-                return
-            last_sent = max((m.id for m in recent if m.out), default=0)
-            pending = [m for m in pending if m.id > last_sent]
-            # Leave attachments for the hourly assistant, which can inspect and deliver them.
-            if any(m.media or not m.raw_text for m in pending):
-                advance(uid, newest.id)
-                return
-            context = []
-            for m in reversed(recent):
-                if not m.raw_text:
-                    continue
-                if not m.out and m.sender_id == uid:
-                    context.append({'role':'user', 'content':m.raw_text[:4000]})
-                elif m.out and m.raw_text.startswith('Sakranum · '):
-                    context.append({'role':'assistant', 'content':m.raw_text[:4000]})
-            result = await api.json('POST', '/responses', payload={
-                'model': model, 'reasoning': {'effort':'xhigh'}, 'instructions': rules + DM_RULES,
-                'input': context, 'tools': [file_tool, STOP_TOOL], 'parallel_tool_calls': False,
-                'max_output_tokens': 8000,
+            result = await api.json('POST','/responses',payload={
+                'model':model, 'reasoning':{'effort':'xhigh'}, 'instructions':rules+DM_RULES,
+                'input':context, 'tools':[file_tool,STOP_TOOL], 'parallel_tool_calls':False,
+                'max_output_tokens':8000,
             })
             if result.get('status') != 'completed':
-                advance(uid,newest.id)
                 return
             items = result.get('output', [])
-            call = next((item for item in items if item.get('type') == 'function_call'), None)
+            call = next((item for item in items if item.get('type') == 'function_call'),None)
             if call and call['name'] == 'private_chat_action':
-                advance(uid, newest.id, json.loads(call['arguments'])['action'] == 'pause')
+                finish(msg, pause=json.loads(call['arguments'])['action'] == 'pause')
                 return
             file = None
             if call and call['name'] == 'make_file':
-                name, data = await asyncio.to_thread(render_file, call['arguments'])
-                file = io.BytesIO(data)
-                file.name = name
+                file = await asyncio.to_thread(render_file,call['arguments'])
             reply = '\n'.join(part['text'] for item in items for part in item.get('content', [])
                               if part.get('type') == 'output_text' and part.get('text')).strip()
-            # File delivery and long messages can be completed by the hourly worker if needed.
-            latest = await client.get_messages(target, limit=1)
-            if (not latest or latest[0].id != newest.id or
-                    (datetime.now(timezone.utc) - newest.date).total_seconds() >= FRESH_SECONDS):
+            if not file and (not reply or len(reply.encode('utf-16-le')) > 7900):
                 return
-            if not advance(uid, newest.id):
+            link = await ctx.bot.get_business_connection(cid)
+            if not authorized(link) or not fresh(msg) or not finish(msg):
                 return
+            dest = dict(chat_id=uid,business_connection_id=cid,reply_parameters=ReplyParameters(message_id=mid))
             if file:
-                await client.send_file(target, file, caption='Sakranum · Tayyor.', reply_to=newest.id)
-            elif reply and len(reply.encode('utf-16-le')) <= 7900:
-                await client.send_message(target, 'Sakranum · ' + reply, reply_to=newest.id,
-                                          parse_mode=None, link_preview=False)
-        except errors.FloodWaitError as exc:
-            retry_at = time.monotonic() + max(30, exc.seconds + 1)
+                name,data = file
+                await ctx.bot.send_document(**dest,document=data,filename=name,caption='Sakranum · Tayyor.')
+            else:
+                await ctx.bot.send_message(**dest,text='Sakranum · '+reply,parse_mode=None)
+            with closing(ns['db']()) as conn, conn:
+                conn.execute('INSERT OR REPLACE INTO sakranum_business_turn VALUES(?,?,?,?,?)',
+                             (*key,mid,msg.text[:3500],(file[0] if file else reply)[:3500]))
+                conn.execute('DELETE FROM sakranum_business_turn WHERE cid=? AND uid=? AND mid NOT IN '
+                             '(SELECT mid FROM sakranum_business_turn WHERE cid=? AND uid=? ORDER BY mid DESC LIMIT 8)',
+                             key+key)
         except Exception as exc:
-            retry_at = time.monotonic() + 120
-            reason = str(exc) if isinstance(exc, PermissionError) else type(exc).__name__
-            LOG.warning('SAKRANUM_DM unavailable: %s', reason)
+            LOG.warning('SAKRANUM_BUSINESS reply deferred: %s',type(exc).__name__)
 
-    app.job_queue.run_repeating(check, interval=20, first=5, name='sakranum-private-dm',
-                                job_kwargs={'max_instances': 1, 'coalesce': True, 'misfire_grace_time': 10})
+    async def received(update,ctx):
+        msg = update.business_message or update.edited_business_message
+        if not msg or msg.chat.type != 'private' or msg.chat.id not in ids:
+            raise ApplicationHandlerStop
+        if (msg.chat.username or '').casefold() != username:
+            raise ApplicationHandlerStop
+        cid, uid, mid = msg.business_connection_id, msg.chat.id, msg.message_id
+        link = await ctx.bot.get_business_connection(cid)
+        if not authorized(link):
+            raise ApplicationHandlerStop
+        incoming = msg.from_user and msg.from_user.id == uid and not msg.sender_business_bot
+        stop = bool(incoming and explicit_stop(msg.text or ''))
+        wait = bool(incoming and not stop and msg.text and fresh(msg))
+        if update.edited_business_message:
+            # A job still holding the original wording must not reply after an edit.
+            with closing(ns['db']()) as conn, conn:
+                conn.execute('UPDATE sakranum_business_chat SET pending=0,paused=MAX(paused,?) '
+                             'WHERE cid=? AND uid=? AND last_id=?', (int(stop),cid,uid,mid))
+            raise ApplicationHandlerStop
+        with closing(ns['db']()) as conn, conn:
+            added = conn.execute('INSERT INTO sakranum_business_chat VALUES(?,?,?,?,?) '
+                                 'ON CONFLICT(cid,uid) DO UPDATE SET last_id=excluded.last_id,'
+                                 'pending=excluded.pending,paused=MAX(paused,excluded.paused) '
+                                 'WHERE excluded.last_id>last_id AND paused=0',
+                                 (cid,uid,mid,int(wait),int(stop))).rowcount
+        if wait and added:
+            ctx.job_queue.run_once(deliver,when=2,data=msg)
+        raise ApplicationHandlerStop
+
+    async def check_mode(ctx):
+        bot = await ctx.bot.get_me()
+        LOG.info('SAKRANUM_BUSINESS listener ready; telegram_mode=%s',bool(bot.can_connect_to_business))
+
+    async def deleted(update,ctx):
+        change = update.deleted_business_messages
+        if change.chat.id in ids:
+            with closing(ns['db']()) as conn, conn:
+                conn.executemany('UPDATE sakranum_business_chat SET pending=0 '
+                                 'WHERE cid=? AND uid=? AND last_id=?',
+                                 [(change.business_connection_id,change.chat.id,mid) for mid in change.message_ids])
+        raise ApplicationHandlerStop
+
+    app.add_handler(BusinessConnectionHandler(connection_changed),group=-1000)
+    app.add_handler(BusinessMessagesDeletedHandler(deleted),group=-1000)
+    app.add_handler(MessageHandler(filters.UpdateType.BUSINESS_MESSAGES,received),group=-1000)
+    app.job_queue.run_once(check_mode,when=4)
