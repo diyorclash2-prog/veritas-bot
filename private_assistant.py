@@ -18,9 +18,11 @@ from ai_spending import MeteredAPI, Spending
 from astra_support import AIUnavailable
 
 MODEL = "gpt-6.2-astra"
+ASSISTANT_NAME = "Sakranum"
 LOG = logging.getLogger(__name__)
-RULES = """You are Veritas, an AI assistant. Reply naturally in Uzbek or the user's language.
-Use Veritas branding. Omit underlying provider/model names from greetings, answers and file credits.
+RULES = f"""You are {ASSISTANT_NAME}, an AI assistant. Reply naturally in Uzbek or the user's language.
+Use {ASSISTANT_NAME} when identifying yourself or signing files, even if older messages use a former name.
+Omit underlying provider/model names from greetings, answers and file credits.
 Be truthful about capabilities. Complete ordinary requests directly. Your available actions here are
 answering, interpreting provided content, and creating downloadable files. For a PDF worksheet or
 presentation use make_file with pdf format, separating pages/slides with a form feed. For code or
@@ -32,7 +34,7 @@ FILE_TOOL = {"type":"function","name":"make_file","description":"Send a generate
 def render_file(arguments):
     spec = json.loads(arguments)
     filename = PurePath(spec["filename"].replace("\\","/")).name
-    filename = re.sub(r'[^\w. -]', '_', filename)[:100].strip('. ') or 'Veritas'
+    filename = re.sub(r'[^\w. -]', '_', filename)[:100].strip('. ') or ASSISTANT_NAME
     body = spec['content']
     if not isinstance(body,str) or not body.strip(): raise ValueError("empty file")
     if spec["format"] != "pdf": return filename, body.encode()
@@ -63,7 +65,7 @@ def register_private_assistant(app, ns):
     async def start(update,ctx):
         if ctx.args: return
         ns['ensure_user'](update.effective_user)
-        await update.message.reply_text('Salom! Men Veritas, AI yordamchingizman. Savol yozing, rasm yoki PDF yuboring. Qanday yordam beray?')
+        await update.message.reply_text(f'Salom! Men {ASSISTANT_NAME}, AI yordamchingizman. Savol yozing, rasm yoki PDF yuboring. Qanday yordam beray?')
         raise ApplicationHandlerStop
 
     async def answer(update,ctx):
@@ -116,8 +118,15 @@ def register_private_assistant(app, ns):
 
     async def probe(ctx):
         try:
-            result=await api.json('POST','/responses',payload={'model':MODEL,'reasoning':{'effort':'xhigh'},'input':'Reply OK.','max_output_tokens':512})
-            LOG.info('PRIVATE_AI_PROBE %s model=%s bot=@%s',result.get('status'),result.get('model'),ctx.bot.username)
+            result = await api.json('POST', '/responses', payload={
+                'model': MODEL, 'reasoning': {'effort': 'xhigh'}, 'instructions': RULES,
+                'input': 'Isming nima? Faqat ismingni yoz.', 'max_output_tokens': 512,
+            })
+            reply = ''.join(part.get('text', '') for item in result.get('output', [])
+                            for part in item.get('content', []) if part.get('type') == 'output_text')
+            name_matches = reply.strip().rstrip('.!').casefold() == ASSISTANT_NAME.casefold()
+            LOG.info('PRIVATE_AI_PROBE %s model=%s bot=@%s name_matches=%s',
+                     result.get('status'), result.get('model'), ctx.bot.username, name_matches)
         except Exception as exc:
             LOG.warning('PRIVATE_AI_PROBE failed reason=%s bot=@%s',getattr(exc,'code',type(exc).__name__),ctx.bot.username)
 
