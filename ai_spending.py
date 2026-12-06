@@ -22,6 +22,8 @@ INPUT_RATE = 12_500  # $12.50 / million, in nanodollars/token
 OUTPUT_RATE = 50_000
 MAX_INPUT = 200_000
 MAX_OUTPUT = 8_000
+GENERATION_TIMEOUT = 95
+PRIVATE_SCOPE = 'private_assistant'
 
 
 class BudgetError(AIUnavailable):
@@ -78,7 +80,30 @@ class Spending:
 
     def block(self):
         with self.database.db() as db:
-            db.execute("INSERT OR IGNORE INTO ai_spending_meta VALUES('blocked','1')")
+            db.execute("INSERT OR REPLACE INTO ai_spending_meta VALUES('blocked','review')")
+
+    def recover_private_network_hold(self, failure_time):
+        """Unlock only a legacy hold correlated with an operator-verified network error."""
+        failed = datetime.fromisoformat(failure_time.replace('Z', '+00:00'))
+        if failed.utcoffset() is None or failed.timestamp() > self.clock():
+            raise ValueError('Expected a past timestamp with a timezone')
+        with self.database.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            flag = db.execute("SELECT value FROM ai_spending_meta WHERE key='blocked'").fetchone()
+            if not flag or flag[0] != '1':
+                return False
+            pending = db.execute(
+                "SELECT scope, created FROM ai_spending WHERE state='reserved' LIMIT 2"
+            ).fetchall()
+            if len(pending) != 1 or pending[0]['scope'] != PRIVATE_SCOPE:
+                return False
+            # created is truncated to whole seconds. Only match the original call window.
+            age = failed.timestamp() - pending[0]['created']
+            if not 0 <= age < GENERATION_TIMEOUT + 1:
+                return False
+            # Keep the entire reservation outstanding, including after a month change.
+            db.execute("DELETE FROM ai_spending_meta WHERE key='blocked' AND value='1'")
+            return True
 
     def settle(self, ident, charge):
         with self.database.db() as db:
@@ -86,7 +111,7 @@ class Spending:
             row = db.execute('SELECT * FROM ai_spending WHERE id=?', (ident,)).fetchone()
             if not row or row['state'] != 'reserved': raise ValueError('Unknown reservation')
             if type(charge) is not int or not 0 <= charge <= row['reserved']:
-                db.execute("INSERT OR IGNORE INTO ai_spending_meta VALUES('blocked','1')")
+                db.execute("INSERT OR REPLACE INTO ai_spending_meta VALUES('blocked','review')")
                 invalid = True
             else:
                 db.execute("UPDATE ai_spending SET charged=?,state='settled' WHERE id=?", (charge,ident))
@@ -142,7 +167,7 @@ class MeteredAPI(OpenAITransport):
         ident = self.spending.reserve(reserved,self.scope)
         request = {**payload,'service_tier':'default','store':False,'max_output_tokens':output}
         try:
-            data = await asyncio.wait_for(self.upstream.json('POST','/responses',payload=request),timeout=95)
+            data = await asyncio.wait_for(self.upstream.json('POST','/responses',payload=request),timeout=GENERATION_TIMEOUT)
             usage = data.get('usage') or {}
             incoming, outgoing = usage.get('input_tokens'), usage.get('output_tokens')
             actual_model = data.get('model') or ''
@@ -158,8 +183,13 @@ class MeteredAPI(OpenAITransport):
                 # Explicit pre-generation rejection: no inference ran. Funding
                 # or fixing the key should not require erasing an unknown bill.
                 self.spending.settle(ident,0)
-            else:
+            elif not (self.scope == PRIVATE_SCOPE and exc.code == 'network'):
                 self.spending.block()
+            raise
+        except asyncio.TimeoutError:
+            if self.scope != PRIVATE_SCOPE:
+                self.spending.block()
+            # Generation may have been billed. The full reservation remains outstanding.
             raise
         except BaseException:
             self.spending.block()

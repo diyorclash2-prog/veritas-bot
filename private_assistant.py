@@ -15,7 +15,7 @@ import fitz
 from telegram import ReplyKeyboardRemove
 from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler, filters
 
-from ai_spending import MeteredAPI, Spending
+from ai_spending import BudgetError, MeteredAPI, PRIVATE_SCOPE, Spending
 from astra_support import AIUnavailable
 from sakranum_files import create_presentation, create_project, create_word
 
@@ -77,7 +77,15 @@ def register_private_assistant(app, ns):
     if not ids: return
     audience = filters.ChatType.PRIVATE & filters.User(user_id=ids)
     database = SimpleNamespace(db=ns['db'])
-    api = MeteredAPI(Spending(database),'private_assistant',model=MODEL)
+    spending = Spending(database)
+    failed_at = os.getenv('VERITAS_PRIVATE_AI_RECOVER_NETWORK_AT')
+    if failed_at:
+        try:
+            recovered = spending.recover_private_network_hold(failed_at)
+            LOG.info('Private AI network hold recovery applied=%s', recovered)
+        except (ValueError, OverflowError):
+            LOG.warning('Invalid private AI network failure timestamp')
+    api = MeteredAPI(spending, PRIVATE_SCOPE, model=MODEL)
     with closing(database.db()) as conn, conn:
         conn.execute('CREATE TABLE IF NOT EXISTS private_veritas_turns(uid INTEGER, mid INTEGER, question TEXT, answer TEXT, PRIMARY KEY(uid,mid))')
 
@@ -135,6 +143,9 @@ def register_private_assistant(app, ns):
             with closing(database.db()) as conn,conn:
                 conn.execute('INSERT OR REPLACE INTO private_veritas_turns VALUES(?,?,?,?)',(uid,msg.message_id,text[:3500],'\n'.join(delivered)[:5000]))
                 conn.execute('DELETE FROM private_veritas_turns WHERE uid=? AND mid NOT IN (SELECT mid FROM private_veritas_turns WHERE uid=? ORDER BY mid DESC LIMIT 10)',(uid,uid))
+        except BudgetError as exc:
+            LOG.warning('private assistant request failed: %s', exc.code)
+            await msg.reply_text(exc.user_message, reply_markup=ReplyKeyboardRemove())
         except Exception as exc:
             LOG.warning('private assistant request failed: %s',getattr(exc,'code',type(exc).__name__))
             await msg.reply_text('Hozir so‘rovni yakunlay olmadim. Birozdan keyin qayta urinib ko‘ring.',
