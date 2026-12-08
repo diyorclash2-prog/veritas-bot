@@ -7,7 +7,8 @@ from pathlib import Path
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from scanner import STYLES, infer_title, pdf, suggest, unpack_pdf, uploads
+from scanner import infer_title, unpack_pdf, uploads
+from booklayout import render_book
 
 DATA = Path(os.getenv("DATA_DIR","data"))
 FINISH="📕 Kitob tayyorlash"
@@ -38,7 +39,7 @@ def export_parts(paths, style, title, out, ocr):
     results=[]
     def render(first,last):
         path=out/f"{first+1:04d}-{last:04d}.pdf"
-        pdf(paths[first:last],style,title,path,ocr,start=first+1,cover=first==0)
+        render_book(paths[first:last],title,path,start=first+1,cover=first==0)
         if path.stat().st_size<=LIMIT or last-first==1:
             results.append(path)
         else:
@@ -74,7 +75,7 @@ async def finish_book(m, root, pages, options, mode=BUILD):
                 state.write_text(json.dumps(options,ensure_ascii=False))
                 if mode==PREVIEW:
                     result=out/"Namuna.pdf"
-                    await asyncio.to_thread(pdf,pages[:3],"auto",title,result)
+                    await asyncio.to_thread(render_book,pages[:3],title,result)
                     files=[result]
                 else:
                     files=await asyncio.to_thread(export_parts,pages,"auto",title,out,mode==OCR)
@@ -114,6 +115,7 @@ async def handle(update, context):
     if text==CONFIRM:
         for page in pages:
             page.unlink()
+            page.with_suffix(".pdf").unlink(missing_ok=True)
         settings.unlink(missing_ok=True)
         return await start(update,context)
     if text in (ADD, FINISH):
@@ -147,7 +149,7 @@ async def handle(update, context):
         source_pdf=name.casefold().endswith(".pdf") or raw.startswith(b"%PDF-")
         async with WORKERS:
             if source_pdf:
-                scans,embedded=await asyncio.to_thread(unpack_pdf,raw,1000-len(pages))
+                scans,embedded,originals=await asyncio.to_thread(unpack_pdf,raw,1000-len(pages))
                 if embedded and not pages:
                     options.update(embedded=embedded)
             else:
@@ -156,6 +158,8 @@ async def handle(update, context):
             path=root/f"{i:04d}.jpg"
             stage=path.with_suffix(".part")
             stage.write_bytes(data)
+            if source_pdf:
+                path.with_suffix(".pdf").write_bytes(originals[i-len(pages)-1])
             stage.replace(path)
     except Exception as exc:
         import logging

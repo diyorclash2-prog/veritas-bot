@@ -121,11 +121,15 @@ def unpack_pdf(raw, remaining):
         if not title_from_text(name):
             name = title_from_text(doc[0].get_text()) or ""
         pages = []
+        originals = []
         for page in doc:
             scale=min(2.5,2250/max(page.rect.width,page.rect.height))
             picture=page.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csRGB,alpha=False)
             pages.append(picture.tobytes("jpeg",jpg_quality=85))
-        return pages, title_from_text(name)
+            with fitz.open() as single:
+                single.insert_pdf(doc,from_page=page.number,to_page=page.number,links=False,annots=False)
+                originals.append(single.tobytes(garbage=3,deflate=True))
+        return pages, title_from_text(name), originals
 
 
 def infer_title(paths, embedded=""):
