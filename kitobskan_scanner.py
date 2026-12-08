@@ -135,9 +135,11 @@ def unpack_pdf(raw, remaining):
 def infer_title(paths, embedded=""):
     if embedded:
         return embedded
+    from ocr_quality import transcribe_scan
     for path in paths[:3]:
         try:
-            title=title_from_text(recognize(path,path.stat().st_mtime_ns))
+            _,paragraphs,_=transcribe_scan(path)
+            title=title_from_text("\n".join(paragraphs))
         except (OSError,subprocess.TimeoutExpired):
             continue
         if title:

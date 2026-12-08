@@ -8,6 +8,7 @@ import fitz
 from PIL import Image, ImageEnhance
 
 from scenes import MOTIFS, scene_for
+from ocr_quality import transcribe_scan
 
 FONTS=Path("/usr/share/fonts/truetype/dejavu")
 BODY=FONTS/"DejaVuSerif.ttf"
@@ -60,14 +61,14 @@ def image_bytes(data):
     return out.getvalue(),im.size
 
 
-def scanned_figures(path, text_boxes, rect):
+def scanned_figures(image, text_boxes):
     try:
         import cv2
         import numpy as np
     except ImportError:
         return []
-    with Image.open(path) as source:
-        im=source.convert("RGB")
+    original_width,original_height=image.size
+    im=image.copy()
     im.thumbnail((850,1100))
     w,h=im.size
     rgb=np.array(im)
@@ -76,10 +77,10 @@ def scanned_figures(path, text_boxes, rect):
     mask=np.uint8((shade<180)|(chroma>65))*255
     for box in text_boxes:
         x0,y0,x1,y1=box
-        left=max(0,int(x0/rect.width*w)-3)
-        top=max(0,int(y0/rect.height*h)-3)
-        right=min(w,int(x1/rect.width*w)+4)
-        bottom=min(h,int(y1/rect.height*h)+4)
+        left=max(0,int(x0/original_width*w)-3)
+        top=max(0,int(y0/original_height*h)-3)
+        right=min(w,int(x1/original_width*w)+4)
+        bottom=min(h,int(y1/original_height*h)+4)
         mask[top:bottom,left:right]=0
     mask[:6]=mask[-6:]=0
     mask[:,:6]=mask[:,-6:]=0
@@ -95,7 +96,7 @@ def scanned_figures(path, text_boxes, rect):
             continue
         out=io.BytesIO()
         im.crop((x,y,x+bw,y+bh)).save(out,"JPEG",quality=90)
-        result.append((y/h*rect.height,"image",out.getvalue(),0))
+        result.append((y/h*original_height,"image",out.getvalue(),0))
     return sorted(result)[:10]
 
 
@@ -119,16 +120,17 @@ def extract(path,stamp):
     text="\n".join(item[2] for item in elements if item[1]=="text")
     if len(text.strip())>=12:
         return sorted(elements,key=lambda item:item[0])
-    pix=fitz.Pixmap(path)
-    with fitz.open("pdf",pix.pdfocr_tobytes(language="uzb+eng+rus")) as image:
-        page=image[0]
-        blocks=page.get_text("blocks",sort=True)
-        if len("".join(b[4] for b in blocks).strip())>=12:
-            result=[(b[1],"text",tidy(b[4]),0) for b in blocks if tidy(b[4])]
-            illustrations= [item for item in elements if item[1]=="image"]
-            result.extend(illustrations or scanned_figures(path,[b[:4] for b in blocks],page.rect))
-            return sorted(result,key=lambda item:item[0])
-    return [(0,"unreadable",Path(path).read_bytes(),0)]
+    upright,paragraphs,boxes=transcribe_scan(path)
+    if paragraphs:
+        # OCR reading order supplies paragraphs. Keep illustrations below the corresponding text.
+        results=[(i,"text",p,0) for i,p in enumerate(paragraphs)]
+        figures=[item for item in elements if item[1]=="image"]
+        if not figures:
+            figures=scanned_figures(upright,boxes)
+        return results+figures
+    original=io.BytesIO()
+    upright.save(original,"JPEG",quality=88)
+    return [(0,"unreadable",original.getvalue(),0)]
 
 
 def wrap(text,font,size,width):
@@ -187,7 +189,7 @@ def render_book(paths,title,target,start=1,cover=True):
                 if kind in ("image","unreadable"):
                     data,(w,h)=image_bytes(value)
                     if kind=="unreadable":
-                        page.insert_text((66,y),"Matn yetarlicha tiniq emas. Asl sahifa:",fontsize=12,color=INK)
+                        page.insert_text((66,y),"Bu sahifaning matni ishonchli o‘qilmadi.",fontname="BookBody",fontfile=str(BODY),fontsize=11,color=INK)
                         y+=21
                     iw=min(452,((665 if kind=="unreadable" else 315)*w/h))
                     ih=iw*h/w
