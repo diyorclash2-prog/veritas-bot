@@ -102,7 +102,53 @@ def recognize(path,mtime):
     return result.stdout.decode("utf-8",errors="replace")[:16000]
 
 
+def title_from_text(text):
+    for line in text.splitlines():
+        title = " ".join(line.split()).strip("—–-: ")
+        if 4 <= len(title) <= 95 and sum(c.isalpha() for c in title) >= 4 and len(title.split()) <= 13:
+            if title.casefold() not in {"muqova", "mundarija", "kirish", "contents"}:
+                return title
+    return ""
+
+
+def unpack_pdf(raw, remaining):
+    with fitz.open(stream=raw,filetype="pdf") as doc:
+        if doc.needs_pass:
+            raise ValueError("PDF parol bilan himoyalangan.")
+        if not 0 < doc.page_count <= remaining:
+            raise ValueError("Bu PDF bilan sahifalar soni 1 000 dan oshadi.")
+        name = (doc.metadata or {}).get("title") or ""
+        if not title_from_text(name):
+            name = title_from_text(doc[0].get_text()) or ""
+        pages = []
+        for page in doc:
+            scale=min(2.5,2250/max(page.rect.width,page.rect.height))
+            picture=page.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csRGB,alpha=False)
+            pages.append(picture.tobytes("jpeg",jpg_quality=85))
+        return pages, title_from_text(name)
+
+
+def infer_title(paths, embedded=""):
+    if embedded:
+        return embedded
+    for path in paths[:3]:
+        try:
+            title=title_from_text(recognize(path,path.stat().st_mtime_ns))
+        except (OSError,subprocess.TimeoutExpired):
+            continue
+        if title:
+            return title
+    return "Rasmlardan tayyorlangan kitob"
+
+
+def preferred_style(scene, original):
+    return {"water":"🌿 Tabiat","forest":"🌿 Tabiat","city":"📜 Tarixiy","desert":"📜 Tarixiy",
+            "mountain":"🌿 Tabiat","night":"📚 Klassik","school":"🔬 Ilmiy"}.get(scene,original)
+
+
 def pdf(pages, style, title, target, ocr=False, start=1, cover=True):
+    automatic=style=="auto"
+    if automatic:style=suggest(title)[0]
     with fitz.open() as doc:
         if cover:
             page = doc.new_page(width=595,height=842)
@@ -118,14 +164,16 @@ def pdf(pages, style, title, target, ocr=False, start=1, cover=True):
             if ocr:
                 pix=fitz.Pixmap(str(path))
                 with fitz.open("pdf",pix.pdfocr_tobytes(language="uzb+eng+rus")) as original:
-                    draw_scene(page,STYLES[style],scene_for(original[0].get_text() or title))
+                    scene=scene_for(original[0].get_text() or title)
+                    draw_scene(page,STYLES[preferred_style(scene,style) if automatic else style],scene)
                     page.show_pdf_page(region,original,0)
             else:
                 try:
                     text=recognize(path,path.stat().st_mtime_ns)
                 except (OSError,subprocess.TimeoutExpired):
                     text=""
-                draw_scene(page,STYLES[style],scene_for(text or title))
+                scene=scene_for(text or title)
+                draw_scene(page,STYLES[preferred_style(scene,style) if automatic else style],scene)
                 page.insert_image(region,filename=str(path),keep_proportion=True)
             page.insert_text((291,822),str(number),fontsize=10)
         doc.save(target,garbage=3,deflate=True)
