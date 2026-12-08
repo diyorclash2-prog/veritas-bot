@@ -1,0 +1,4 @@
+python-telegram-bot>=22.0,<23
+Pillow>=11,<14
+PyMuPDF>=1.26,<2
+opencv-python-headless>=4.10,<5
