@@ -6,7 +6,7 @@ from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandH
 
 KEYS = {
     '🛡 Veritas': 'home', '🎓 O‘quv • Talaba': 'school',
-    '📝 Test': 'tests', '❓ Savol-javob': 'qa', '❓ Savol-javoblar': 'qa',
+    '❓ Savol-javob': 'qa', '❓ Savol-javoblar': 'qa',
     '🧩 Rebus': 'rebus', '📣 Avtopost': 'post', '📢 Avtopost': 'post',
     '❓ V10 Yordam': 'help', '🌍 Til o‘rganish': 'lingua',
     '🌍 VERITAS LINGUA': 'lingua', '🏠 Bosh menyu': 'home',
@@ -14,7 +14,7 @@ KEYS = {
 }
 MENUS = {'home', 'root:choose', 'root:v8', 'root:v9', 'library', 'hadith',
          'ai_private', 'help:home', 'rebus:start', 'v9:home',
-         'v9:teacher:home', 'v9:student:home', 'nav:tests', 'nav:qa', 'lingua:home'}
+         'v9:teacher:home', 'v9:student:home', 'nav:qa', 'lingua:home'}
 
 
 def cancel_input(context, uid, state):
@@ -28,15 +28,8 @@ def cancel_input(context, uid, state):
 
 
 def section(kind):
-    if kind == 'tests':
-        return ('📝 TESTLAR\n\nDars yoki kitob asosida testni tanlang. Til mashqlari ham shu yerdan ochiladi.', Markup([
-            [Button('🎓 Darslar va testlar', callback_data='root:v9')],
-            [Button('📚 Kitobdan test', callback_data='library')],
-            [Button('🌍 Til mashqlari', callback_data='lingua:home')],
-            [Button('⬅️ Bosh menyu', callback_data='home')]]))
-    return ('❓ SAVOL-JAVOB\n\nAIga savol bering yoki guruhdagi Zakovat bo‘limini oching.', Markup([
+    return ('❓ SAVOL-JAVOB\n\nAIga savol bering.', Markup([
         [Button('🤖 AI bilan savol-javob', callback_data='ai_private')],
-        [Button('🏆 Guruhda Zakovat', callback_data='z11:help:0')],
         [Button('📚 Kitob bo‘yicha savol-javob', callback_data='library')],
         [Button('🌍 Til mashqlari', callback_data='lingua:home')],
         [Button('⬅️ Bosh menyu', callback_data='home')]]))
@@ -66,7 +59,7 @@ def register_navigation(app, namespace):
             await msg.reply_text('🛡 VERITAS\n\nAsosiy bo‘lim:', reply_markup=namespace['main_menu_markup'](user.id))
         elif kind == 'school':
             await msg.reply_text('🎓 O‘QUV • TALABA\n\nTa’lim turini tanlang:', reply_markup=namespace['v9_entry_markup']())
-        elif kind in ('tests', 'qa'):
+        elif kind == 'qa':
             title, markup = section(kind)
             await msg.reply_text(title, reply_markup=markup)
         elif kind == 'lingua':
@@ -90,7 +83,7 @@ def register_navigation(app, namespace):
             return
         if query.data in MENUS:
             cancel_input(context, query.from_user.id, state)
-        if query.data in ('nav:tests', 'nav:qa'):
+        if query.data == 'nav:qa':
             await query.answer()
             text, markup = section(query.data.split(':')[1])
             await query.edit_message_text(text, reply_markup=markup)

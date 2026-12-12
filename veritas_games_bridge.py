@@ -17,7 +17,6 @@ GAME_NAMES={
     'puzzle':'🔢 15-talik','sudoku':'🧩 Sudoku',
     'memory':'🧠 Xotira','sequence':'🔗 Sonlar zanjiri',
     'code':'🐂 Buqa va sigir','merge':'🟨 2048',
-    'ladder':'🏆 Zakovat zinapoyasi'
 }
 
 
