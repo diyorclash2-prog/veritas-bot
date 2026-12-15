@@ -14,6 +14,7 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, MessageHa
 
 from ai_spending import Spending, BudgetError
 from astra_support import AIUnavailable
+import veritas_social as social
 from studio_media import Media, UserHint, visual, sticker_info
 
 LOG = logging.getLogger(__name__)
@@ -27,8 +28,10 @@ HELP = """✨ Veritas AI
 Stiker yuboring yoki unga javoban /stiker yozing. Ovozli xabarga ovoz bilan javob beraman. Ovoz sun’iy intellekt orqali yaratiladi.
 
 “Veritas” desangiz “Labbay” deyman. Guruhda o‘z nomingizdan yoki kanal nomidan “Veritas” deb savol yozing, buyruq yozing yoki mening xabarimga javob bering. Faqat shu chatda menga ko‘rinadigan xabarlardan foydalanaman.
-*aixotira on / off / clear"""
-COMMANDS = {'slayd':'deck','slayt':'deck','pptx':'deck','rasm':'image','ovoz':'voice',
+*aixotira on / off / clear
+
+""" + social.HELP
+COMMANDS = {**social.COMMANDS,'slayd':'deck','slayt':'deck','pptx':'deck','rasm':'image','ovoz':'voice',
             'chat':'chat','stiker':'vision','sticker':'vision','studio':'help','studiya':'help'}
 PROMPTS = {'deck':'Mavzu va slaydlar sonini yozing. Masalan, «Quyosh tizimi, 6 ta slayd».',
            'image':'Chiziladigan manzara, rang va uslubni yozing.',
@@ -122,6 +125,8 @@ def select(msg, bot):
         if not matched or (matched[2] and matched[2].lower() != bot.username.lower()):
             return None
         kind = COMMANDS.get(matched[1].lower())
+        if kind in social.COMMANDS.values() and getattr(msg,'forward_origin',None):
+            return None
         return (kind, (matched[3] or '').strip()) if kind else None
     direct = bool(reply and reply.from_user and reply.from_user.id == bot.id)
     wake = re.compile(r'(?<!\w)(?:@'+re.escape(bot.username)+r'|veritas(?:-x)?)\b[\s,:!—-]*', re.I)
@@ -136,6 +141,9 @@ def select(msg, bot):
         return 'listen', text
     if not private and called_by_name(msg.text,bot):
         return 'wake', ''
+    special = social.natural_request(text)
+    if special:
+        return special
     action = natural(text)
     if action:
         return action, text
@@ -166,6 +174,7 @@ class Studio:
         self.media = Media(ns['OPENAI_API_KEY'], Spending(SimpleNamespace(db=ns['db'])))
         self.busy = set()
         self.topics = OrderedDict()
+        self.social = social.Social(self)
         self.special = {int(x.strip()) for x in os.getenv('VERITAS_PRIVATE_AI_IDS','').split(',') if x.strip().isdecimal()}
 
     def remember(self, msg, uid, role, body):
@@ -181,6 +190,7 @@ class Studio:
             self.ns['v11_memory_add'](msg.chat.id,uid,role,body)
 
     def clear(self, cid):
+        self.social.reset(cid)
         for key in list(self.topics):
             if key[0] == cid:
                 del self.topics[key]
@@ -231,12 +241,16 @@ class Studio:
         channel = channel_sender(msg)
         if not channel and (msg.sender_chat or not msg.from_user or msg.from_user.is_bot):
             return
+        ctx.studio_accepted = True
         if getattr(ctx,'studio_request',None):
             await self.start(update,ctx,ctx.studio_request)
         elif channel:
             body = sticker_info(msg.sticker) if msg.sticker else (msg.text or msg.caption or '').strip()
             if body and not body.startswith(('/', '*')) and not msg.forward_origin:
                 self.remember(msg,channel.id,'user',channel_label(channel)+': '+body)
+                if msg.text and self.eligible(msg.chat,channel.id):
+                    self.social.learn(msg,channel.id)
+                    self.social.observe(msg,channel.id,ctx)
         elif msg.sticker:
             self.remember(msg,msg.from_user.id,'user',msg.from_user.first_name+': '+sticker_info(msg.sticker))
 
@@ -265,6 +279,8 @@ class Studio:
         if request:
             await self.start(update,ctx,request)
             raise ApplicationHandlerStop
+        if msg.text and not msg.text.startswith(('/', '*')) and self.eligible(msg.chat,msg.from_user.id):
+            self.social.learn(msg,msg.from_user.id)
 
     async def start(self, update, ctx, request):
         msg, user = update.effective_message, update.effective_user
@@ -275,6 +291,10 @@ class Studio:
         if channel:
             user = SimpleNamespace(id=channel.id,first_name=channel_label(channel))
         group = msg.chat.type != 'private'
+        if kind in social.COMMANDS.values():
+            response = await self.social.control(msg,user.id,kind,text,ctx.bot)
+            if response:
+                return await msg.reply_text(response,parse_mode=None)
         if kind == 'help':
             extra = ''
             if group:
@@ -291,6 +311,8 @@ class Studio:
             return await msg.reply_text('Bu guruhda AI faol emas. Tariflar uchun *ai yozing.' if group else
                 'Veritas AI obunasini menyudan faollashtiring.',reply_markup=None if group else
                 Markup([[Button('🤖 Veritas AI',callback_data='ai_private')]]))
+        if kind in ('talk','voice'):
+            self.social.learn(msg,user.id)
         reply = msg.reply_to_message
         quote = (reply.text or reply.caption or '')[:3000] if reply and reply.chat.id == msg.chat.id else ''
         if reply and reply.voice and kind == 'voice' and not text:
@@ -314,6 +336,11 @@ class Studio:
     async def job(self,msg,user,bot,kind,text,quote):
         notice = None
         try:
+            if kind in ('fm','meme'):
+                notice = await msg.reply_text('📻 Efirni tayyorlayapman…' if kind=='fm' else '😏 Mem chizyapman…')
+                async with asyncio.timeout(260):
+                    await self.social.manual(msg,bot,kind,text)
+                return
             if kind in ('deck','image','voice','listen'):
                 notice = await msg.reply_text({'deck':'📊 Slaydlarni tayyorlayapman…','image':'🎨 Rasm chizyapman…',
                     'voice':'🎙 Ovozli javobni tayyorlayapman…','listen':'🎧 Ovozni tinglayapman…'}[kind])
@@ -360,6 +387,8 @@ class Studio:
                         'Kanal ortidagi shaxsni taxmin qilmang. Avvalgi nomidan ko‘ra joriy nomi ustun. '
                         +json.dumps({'title':channel.title,'nick':('@'+channel.username if channel.username else None)},
                                     ensure_ascii=False)+'\n')
+        if kind in ('talk','voice','listen','vision'):
+            identity += self.social.context(msg,user.id)
         if kind == 'listen':
             voice = msg.voice or reply.voice
             transcript = await media.transcribe(voice)
@@ -447,6 +476,8 @@ def register_studio(app, ns):
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE &
                     (filters.TEXT|filters.Sticker.ALL|filters.VOICE|filters.PHOTO|filters.Document.IMAGE),studio.private),group=-4)
     async def ready(ctx):
+        LOG.info('SOCIAL ready fm=%s timezone=Asia/Tashkent',bool(ctx.job_queue))
         LOG.info('STUDIO ready group_visibility=%s', 'all' if ctx.bot.can_read_all_group_messages else 'admin_or_direct')
     if app.job_queue:
         app.job_queue.run_once(ready,when=1)
+        app.job_queue.run_repeating(studio.social.tick,60,first=12,name='veritas-fm')

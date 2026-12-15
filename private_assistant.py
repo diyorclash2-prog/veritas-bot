@@ -115,7 +115,8 @@ def register_private_assistant(app, ns):
         history = []
         for _,q,a in reversed(rows):
             history.extend([{'role':'user','content':q},{'role':'assistant','content':a}])
-        content = [{'type':'input_text','text':text}]
+        prefs = app.bot_data["studio"].social.context(msg,uid)
+        content = [{'type':'input_text','text':prefs+text}]
         try:
             obj = msg.photo[-1] if msg.photo else msg.document
             if obj:
