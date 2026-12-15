@@ -15,7 +15,8 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from bot_runtime import OrderedUpdates, FastTranslations, PrivateAnswers
+from bot_runtime import OrderedUpdates, FastTranslations, PrivateAnswers, TelegramRequest
+from astra_support import CHAT_ASTRA
 
 try:
     from telethon import TelegramClient
@@ -1019,6 +1020,13 @@ async def i18n_markup ( markup,lang,bot ) :
     return markup
 
 class VeritasI18nBot ( ExtBot ) :
+    def __init__(self, *args, **kwargs):
+        if kwargs.get('request') is None:
+            kwargs['request'] = TelegramRequest()
+        if kwargs.get('get_updates_request') is None:
+            kwargs['get_updates_request'] = TelegramRequest(connection_pool_size=1)
+        super().__init__(*args, **kwargs)
+
     async def answer_callback_query(self, callback_query_id, *args, **kwargs):
         try:
             return await super().answer_callback_query(callback_query_id, *args, **kwargs)
@@ -3559,7 +3567,8 @@ def _openai_response_sync ( prompt ) :
             "Diniy, tibbiy, huquqiy yoki moliyaviy mavzularda noaniqlik bo‘lsa buni ochiq ayting."
         ),
         "input":prompt,
-        "max_output_tokens":700
+        "max_output_tokens":1200 if OPENAI_MODEL == CHAT_ASTRA else 700,
+        **({"reasoning":{"effort":"low"}, "store":False} if OPENAI_MODEL == CHAT_ASTRA else {})
     },ensure_ascii=False ) .encode ( "utf-8")
     req=urllib.request.Request(
         "https://api.openai.com/v1/responses",
@@ -6829,6 +6838,13 @@ def _autobook_candidate_for_lang ( lang,max_pages=8 ) :
             data=_autobook_json ( url)
         except TimeoutError:
             raise
+        except urllib.error.HTTPError as exc:
+            # Only an invalid page should reset the catalog cursor during an outage.
+            if exc.code != 404 or page == 1:
+                raise
+            page = 1
+            _autobook_state_set('page:'+lang, 1)
+            continue
         except Exception:
             if page!=1:
                 page=1; _autobook_state_set ( 'page:'+lang,1)
@@ -6868,6 +6884,11 @@ async def autobook_import_one ( ctx,lang=None ) :
     lang=lang if lang in AUTOBOOK_LANGS else AUTOBOOK_LANGS[0]
     try:
         candidate=await asyncio.to_thread ( _autobook_candidate_for_lang,lang)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (429, 500, 502, 503, 504):
+            raise
+        log.warning('AUTOBOOK catalog temporarily unavailable HTTP=%s lang=%s', exc.code, lang)
+        return ('failed', 'AUTOBOOK_CATALOG_UNAVAILABLE')
     except TimeoutError:
         log.warning ( 'AUTOBOOK catalog timeout lang=%s',lang)
         return ('failed','AUTOBOOK_CATALOG_TIMEOUT')
@@ -7448,6 +7469,21 @@ async def private_ai_reply(update, ctx):
     await _private_answers.submit(update, ctx, _interactive_private_answer)
 
 
+async def check_chat_connection(ctx):
+    # Only enabled for an explicit deployment check. No Telegram messages sent.
+    try:
+        info = await ctx.bot.get_webhook_info()
+        log.info('TELEGRAM_CHECK bot=@%s polling_ready=%s pending=%d',
+                 ctx.bot.username, not info.url, info.pending_update_count)
+    except Exception as exc:
+        log.warning('TELEGRAM_CHECK failed=%s', type(exc).__name__)
+    try:
+        answer = await asyncio.to_thread(_openai_response_sync, '38 + 29 nechaga teng? Faqat sonni yoz.')
+        log.info('VERITAS_CHAT_CHECK model=%s ok=%s', OPENAI_MODEL, answer == '67')
+    except Exception as exc:
+        log.warning('VERITAS_CHAT_CHECK failed=%s status=%s', type(exc).__name__, getattr(exc, 'code', None))
+
+
 def main (  ) :
     if not TOKEN: raise RuntimeError ( "BOT_TOKEN kiritilmagan.")
     init_db ( )
@@ -7526,6 +7562,8 @@ def main (  ) :
     from bot_navigation import register_navigation
     register_navigation(app, globals())
     app.add_error_handler ( error_handler)
+    if os.getenv('VERITAS_CHAT_CHECK') == '1' and app.job_queue:
+        app.job_queue.run_once(check_chat_connection, when=5)
     log.info ( "VERITAS v9.4 UNIFIED NEWS ROUTER starting")
     app.run_polling ( allowed_updates=Update.ALL_TYPES)
 

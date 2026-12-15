@@ -11,7 +11,7 @@ import time
 import uuid
 from zoneinfo import ZoneInfo
 
-from astra_support import AIUnavailable, ASTRA, OpenAITransport
+from astra_support import AIUnavailable, ASTRA, CHAT_ASTRA, OpenAITransport
 
 UNIT = 1_000_000_000
 LIMIT = 60 * UNIT
@@ -24,6 +24,9 @@ MAX_INPUT = 200_000
 MAX_OUTPUT = 8_000
 GENERATION_TIMEOUT = 95
 PRIVATE_SCOPE = 'private_assistant'
+# The existing $12.50/$50 ceilings also cover 6.3 Standard with default cache
+# retention ($10/$40 per million). MAX_INPUT stays below the 272k threshold.
+PRIVATE_MODELS = frozenset({'gpt-6.2-astra', CHAT_ASTRA})
 
 
 class BudgetError(AIUnavailable):
@@ -136,7 +139,7 @@ class Spending:
 
 class MeteredAPI(OpenAITransport):
     def __init__(self, spending, scope, *, upstream=None, model=ASTRA):
-        if model not in {ASTRA, "gpt-6.2-astra"}:
+        if model != ASTRA and model not in PRIVATE_MODELS:
             raise ValueError("Unpriced model")
         self.model = model
         self.spending, self.scope = spending, scope
@@ -150,7 +153,7 @@ class MeteredAPI(OpenAITransport):
         allowed = {'model','input','instructions','tools','tool_choice','parallel_tool_calls',
                    'reasoning','include','max_output_tokens','store','service_tier'}
         if (not isinstance(payload,dict) or set(payload)-allowed or payload.get('model') != self.model
-                or len(json.dumps(payload)) > (12_000_000 if self.model == "gpt-6.2-astra" else 900_000)
+                or len(json.dumps(payload)) > (12_000_000 if self.model in PRIVATE_MODELS else 900_000)
                 or any(t.get('type')!='function' for t in payload.get('tools',[]))):
             raise BudgetError('budget_pricing')
         output = payload.get('max_output_tokens',MAX_OUTPUT)
@@ -172,7 +175,7 @@ class MeteredAPI(OpenAITransport):
             incoming, outgoing = usage.get('input_tokens'), usage.get('output_tokens')
             actual_model = data.get('model') or ''
             model_matches = actual_model == self.model or (
-                self.model == 'gpt-6.2-astra' and actual_model.startswith(self.model + '-20'))
+                self.model in PRIVATE_MODELS and actual_model.startswith(self.model + '-20'))
             if (not model_matches or data.get('service_tier') != 'default'
                     or type(incoming) is not int or not 0 <= incoming <= bound
                     or type(outgoing) is not int or not 0 <= outgoing <= output):

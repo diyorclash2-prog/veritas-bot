@@ -38,6 +38,16 @@ class PrivateNetworkSpendingTests(unittest.IsolatedAsyncioTestCase):
             'model': self.model, 'input': 'Salom', 'max_output_tokens': 50,
         })
 
+    async def test_63_private_model_settles_usage_including_dated_versions(self):
+        self.model = 'gpt-6.3-astra'
+        for suffix in ('', '-2026-12-10'):
+            answer = {'model': self.model + suffix, 'service_tier': 'default',
+                      'usage': {'input_tokens': 10, 'output_tokens': 4}}
+            self.assertEqual(await self.request(PRIVATE_SCOPE, answer), answer)
+        self.assertFalse(self.book.snapshot()['blocked'])
+        self.assertEqual(self.book.snapshot()['reserved_usd'], 0)
+        self.assertGreater(self.book.snapshot(PRIVATE_SCOPE)['task_usd'], 0)
+
     async def test_network_failure_keeps_full_hold_and_allows_next_private_request(self):
         with self.assertRaises(AIUnavailable):
             await self.request(PRIVATE_SCOPE, AIUnavailable('network'))

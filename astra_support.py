@@ -11,6 +11,7 @@ import httpx
 
 API = 'https://api.openai.com/v1'
 ASTRA = 'gpt-6-astra'
+CHAT_ASTRA = 'gpt-6.3-astra'
 
 
 class AIUnavailable(RuntimeError):
@@ -100,7 +101,7 @@ class OpenAITransport:
         model = model or configured_model()
         payload = {'model': model, 'store': False, 'instructions': instructions,
                    'input': text, 'max_output_tokens': 512 if probe else 4096}
-        if model == ASTRA:
+        if model in (ASTRA, CHAT_ASTRA):
             payload['reasoning'] = {'effort': 'low' if probe else 'medium'}
         data = await self.json('POST', '/responses', payload=payload)
         if data.get('status') != 'completed':

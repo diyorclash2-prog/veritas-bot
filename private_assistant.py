@@ -16,16 +16,16 @@ from telegram import ReplyKeyboardRemove
 from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler, filters
 
 from ai_spending import BudgetError, MeteredAPI, PRIVATE_SCOPE, Spending
-from astra_support import AIUnavailable
+from astra_support import AIUnavailable, CHAT_ASTRA
 from sakranum_files import create_presentation, create_project, create_word
 
-MODEL = "gpt-6.2-astra"
+MODEL = CHAT_ASTRA
 ASSISTANT_NAME = "Sakranum"
 LOG = logging.getLogger(__name__)
 RULES = f"""You are {ASSISTANT_NAME}, an AI assistant. Reply naturally in Uzbek or the user's language.
 Use {ASSISTANT_NAME} when identifying yourself or signing files, even if older messages use a former name.
 You are the private assistant in Diyor's Veritas-X Telegram bot. Veritas AI is the project's
-general assistant; the shared bot also offers group games, tests and language learning.
+general assistant. The shared bot also offers group moderation and language learning.
 When asked about this relationship, explain it directly using those facts.
 This Telegram conversation has its own recent history and the tools listed below.
 You have no access to the owner's separate assistant session, accounts or devices through this chat.
@@ -155,15 +155,15 @@ def register_private_assistant(app, ns):
     async def probe(ctx):
         try:
             result = await api.json('POST', '/responses', payload={
-                'model': MODEL, 'reasoning': {'effort': 'xhigh'}, 'instructions': RULES,
-                'input': 'Isming nima va Veritas AIdan nima farqing bor? Ikki qisqa gapda tushuntir.',
-                'max_output_tokens': 1024,
+                'model': MODEL, 'reasoning': {'effort': 'low'}, 'instructions': RULES,
+                'input': '17 + 26 nechaga teng? Faqat sonni yoz.',
+                'max_output_tokens': 256,
             })
             reply = ''.join(part.get('text', '') for item in result.get('output', [])
                             for part in item.get('content', []) if part.get('type') == 'output_text')
-            name_matches = ASSISTANT_NAME.casefold() in reply.casefold()
-            LOG.info('PRIVATE_AI_PROBE %s model=%s bot=@%s name_matches=%s identity_reply=%r',
-                     result.get('status'), result.get('model'), ctx.bot.username, name_matches, reply[:400])
+            ok = result.get('status') == 'completed' and reply.strip() == '43'
+            LOG.log(logging.INFO if ok else logging.WARNING,
+                    'PRIVATE_AI_PROBE ok=%s model=%s bot=@%s', ok, result.get('model'), ctx.bot.username)
         except Exception as exc:
             LOG.warning('PRIVATE_AI_PROBE failed reason=%s bot=@%s',getattr(exc,'code',type(exc).__name__),ctx.bot.username)
 

@@ -1,7 +1,25 @@
 """Bounded update scheduling and fast, cache-backed UI translation."""
 import asyncio
 from contextlib import AsyncExitStack
+import logging
+
+import httpx
+from telegram.error import NetworkError
 from telegram.ext import BaseUpdateProcessor
+from telegram.request import HTTPXRequest
+
+
+class TelegramRequest(HTTPXRequest):
+    """Retry only connection setup. A read/write failure may follow delivery."""
+    async def do_request(self, *args, **kwargs):
+        for attempt in range(3):
+            try:
+                return await super().do_request(*args, **kwargs)
+            except NetworkError as exc:
+                if attempt == 2 or not isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    raise
+                logging.getLogger(__name__).warning('Telegram connect retry %d/2', attempt + 1)
+                await asyncio.sleep(0.4 * 2 ** attempt)
 
 
 class OrderedUpdates(BaseUpdateProcessor):

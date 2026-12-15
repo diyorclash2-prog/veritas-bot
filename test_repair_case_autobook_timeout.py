@@ -83,6 +83,16 @@ class AutobookTimeoutTests(unittest.IsolatedAsyncioTestCase):
                 self.ns['_autobook_json']('https://example.invalid/books')
         request.assert_not_called()
 
+    async def test_service_outage_preserves_cursor_until_next_run(self):
+        for status in (429, 503):
+            error = urllib.error.HTTPError('https://gutendex.com/books', status, 'busy', {}, None)
+            with patch.object(urllib.request, 'urlopen', side_effect=error) as request:
+                self.assertEqual(await self.ns['autobook_import_one'](Mock(), 'en'),
+                                 ('failed', 'AUTOBOOK_CATALOG_UNAVAILABLE'))
+                request.assert_called_once()
+                self.assertEqual(self.state['page:en'], '3')
+                self.ns['execute'].assert_not_called()
+
     async def test_unrelated_errors_are_not_reported_as_timeouts(self):
         self.state['page:en'] = '1'
         with patch.object(urllib.request, 'urlopen', side_effect=ValueError('invalid response')):
