@@ -17,7 +17,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from bot_runtime import OrderedUpdates, FastTranslations, PrivateAnswers, TelegramRequest
 from astra_support import CHAT_ASTRA
-from veritas_studio import register_studio
+from veritas_studio import BANTER, register_studio, channel_sender
 
 try:
     from telethon import TelegramClient
@@ -4961,6 +4961,14 @@ async def passive ( update,ctx ) :
             settings = one("SELECT * FROM groups WHERE chat_id=?", (chat.id,))
             if blocked_content(msg,chat.id,settings):
                 await rose_delete(msg)
+                return
+            if update.message and channel_sender(msg):
+                # Keep bare URLs out of AI context when link protection is enabled,
+                # without expanding the set of messages deleted by moderation.
+                if settings and (settings['links'] or json.loads(settings['locks'] or '{}').get('links')):
+                    if re.search(r'\b(?:https?://|www\.|t\.me/|telegram\.me/)',msg.text or msg.caption or '',re.I):
+                        return
+                await ctx.application.bot_data['studio'].group(update,ctx)
         return
     if not u or u.is_bot or not update.message:
         return
@@ -6744,11 +6752,11 @@ def _wake_normalize ( text ) :
 
 async def veritas_wake_handler ( update,ctx ) :
     msg=update.effective_message; chat=update.effective_chat; user=update.effective_user
-    if not msg or not chat or not user or user.is_bot or chat.type not in ('group','supergroup') or not msg.text:
+    if not msg or not chat or not user or user.is_bot or msg.sender_chat or chat.type not in ('group','supergroup') or not msg.text:
         return
-    t=_wake_normalize ( msg.text)
-    wake=re.fullmatch ( r"\s*veritas[,.! ]+ ( ?:uyg['’]?on|uygon ) [.!? ]*\s*",t,re.I)
-    ping=re.fullmatch ( r"\s*veritas[,.! ]+ ( ?:shu\s*yerda\s*misan|shuyerdamisan|shu\s*yerdamisan ) [.!? ]*\s*",t,re.I)
+    t=_wake_normalize(msg.text)
+    wake=re.fullmatch(r"veritas[,.! ]+uyg'?on[.!? ]*",t,re.I)
+    ping=re.fullmatch(r"veritas[,.! ]+shu\s*yerda\s*misan[.!? ]*",t,re.I)
     if not (wake or ping ) :
         return
     try:
@@ -7235,7 +7243,7 @@ async def group_book_callback ( update,ctx ) :
 
 
 # =========================================================
-VERITAS_CHEEKY_STYLE = (
+VERITAS_CHEEKY_STYLE = BANTER + (
     'SUHBAT USLUBI (faqat oddiy AI suhbatga ) : Veritas-X — ziyrak, mustaqil fikrli, '
     'biroz bezbet va o‘tkir kinoyali, lekin samimiy yordamchi. '
     'Suhbatga yarasha qisqa, tabiiy va qiziqarli hazil qilsin; ba’zan mayin hazil bilan '

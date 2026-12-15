@@ -275,3 +275,120 @@ class GroupModeration(unittest.IsolatedAsyncioTestCase):
     async def test_no_success_notice_when_restriction_fails(self):
         self.request.failure=('restrictChatMember','not enough rights')
         self.assertEqual(await self.burst(-3007,count=6),['restrictChatMember'])
+
+
+class ChannelChat(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = existing.DispatchTests.asyncSetUp
+    asyncTearDown = existing.DispatchTests.asyncTearDown
+    send = existing.DispatchTests.send
+    studio = Dispatch.studio
+    settle = Dispatch.settle
+
+    def enable(self):
+        self.bot_module.AI_RATE_CACHE.clear()
+        self.studio.media.key='test'
+        self.studio.media.answer=AsyncMock(return_value='Qani, gapiring!')
+        self.bot_module.execute('INSERT INTO ai_group_subscriptions VALUES (?,?,?,?,?)',
+                                (-789,101,2200000000,'test',1))
+
+    async def post(self, text, cid=-123, username='muzata', title='Muzata', automatic=False,
+                   reply=False, no_from=False, anonymous=False, group=-789):
+        self.sequence+=1
+        chat={'id':group,'type':'supergroup','title':'Offline'}
+        msg={'message_id':self.sequence,'date':1,'chat':chat,'text':text}
+        if cid:
+            msg['sender_chat']=chat if anonymous else {'id':cid,'type':'channel','title':title,'username':username}
+            msg['is_automatic_forward']=automatic
+            if not no_from:
+                msg['from']={'is_bot':True,'id':136817688,'first_name':'Channel'}
+        else:
+            msg['from']={'is_bot':False,'id':101,'first_name':'Test'}
+        if reply:
+            msg['reply_to_message']={'message_id':40,'chat':chat,'from':{'is_bot':True,'id':900001,
+                                    'first_name':'Offline'},'date':1,'text':'Labbay'}
+        before=len(self.request.calls)
+        up=Update.de_json({'update_id':self.sequence,'message':msg},self.app.bot)
+        await self.app.process_update(up)
+        await self.settle()
+        return [d['text'] for e,d in self.request.calls[before:] if e=='sendMessage']
+
+    async def test_exact_wake_once_without_group_ai_or_paid_call(self):
+        self.studio.media.answer=AsyncMock()
+        for who in (None,-123):
+            self.assertEqual(await self.post('Veritas',who),['Labbay'])
+            self.assertEqual(await self.post(' VERITAS! ',who),['Labbay'])
+        self.assertEqual(await self.post('@offline_bot',no_from=True),['Labbay'])
+        self.assertEqual(await self.post('Veritas',automatic=True),[])
+        self.assertEqual(await self.post('Veritas',anonymous=True),[])
+        self.assertEqual(await self.post('Veritasga yozdim'),[])
+        calls=await self.send('Veritas',uid=202)
+        self.assertEqual([d['text'] for e,d in calls if e=='sendMessage'],['Labbay'])
+        self.studio.media.answer.assert_not_called()
+
+    async def test_shared_fake_sender_separate_histories_rate_and_nicks(self):
+        self.enable()
+        self.assertEqual(await self.post('Kechagi manzil Xiva'),[])
+        self.assertEqual(await self.post('Veritas, qayerga boramiz?'),['Muzata (@muzata) — Qani, gapiring!'])
+        self.assertEqual(await self.post('Salom!',-456,'boshqa','Muzata',reply=True),
+                         ['Muzata (@boshqa) — Qani, gapiring!'])
+        calls=self.studio.media.answer.await_args_list
+        self.assertIn('Xiva',calls[0].args[1])
+        self.assertIn('qitmir',calls[0].args[0])
+        self.assertIn('@boshqa',calls[1].args[1])
+        self.assertNotIn('Xiva',calls[1].args[1])
+        self.assertNotIn('@muzata',calls[1].args[1])
+        self.assertFalse(self.bot_module.one('SELECT 1 FROM members WHERE chat_id=-789'))
+        self.assertFalse(any(e=='restrictChatMember' for e,d in self.request.calls))
+
+    async def test_rename_and_no_public_username(self):
+        self.enable()
+        await self.post('Moviy daftar')
+        result=await self.post('Veritas, nega?',username=None,title='Yangi nom',no_from=True)
+        self.assertEqual(result,['Yangi nom — Qani, gapiring!'])
+        prompt=self.studio.media.answer.await_args.args[1]
+        self.assertIn('Yangi nom',prompt)
+        self.assertIn('Moviy daftar',prompt)
+        self.assertNotIn('136817688',prompt)
+        self.assertEqual(await self.post('Veritas, yangilik?',group=-790),
+                         ['Bu guruhda AI faol emas. Tariflar uchun *ai yozing.'])
+
+    async def test_no_memory_when_disabled_or_message_blocked(self):
+        self.enable()
+        self.bot_module.v11_setting(-789)
+        self.bot_module.execute('UPDATE v11_chat_settings SET memory_on=0 WHERE chat_id=-789')
+        await self.post('Veritas, men kimman?')
+        self.assertFalse(self.bot_module.one('SELECT 1 FROM v11_memory WHERE chat_id=-789'))
+        self.bot_module.execute("INSERT INTO blacklist VALUES(-789,'taqiqlangan')")
+        self.assertEqual(await self.post('Veritas taqiqlangan',cid=-456),[])
+        self.assertEqual(await self.post('Veritas https://t.me/example',cid=-7890),[])
+        self.assertEqual(await self.post('Veritas https://example.org',cid=-456),[])
+        self.assertEqual(sum(e=='deleteMessage' for e,d in self.request.calls),1)
+        self.studio.media.answer.assert_awaited_once()
+        self.bot_module.execute('UPDATE groups SET links=0 WHERE chat_id=-789')
+        self.assertTrue(await self.post('Veritas https://example.org',cid=-456))
+        self.assertEqual(self.studio.media.answer.await_count,2)
+
+    async def test_forum_topic_and_chat_isolation(self):
+        self.enable()
+        def forum(topic, cid=-123):
+            return NS(chat=NS(id=-789,type='supergroup',is_forum=True),message_thread_id=topic,
+                      sender_chat=NS(id=cid,type='channel'),is_automatic_forward=False)
+        self.studio.remember(forum(1),-123,'user','A')
+        self.studio.remember(forum(1),-456,'user','B')
+        self.studio.remember(forum(2),-123,'user','C')
+        self.assertEqual(self.studio.history(forum(1)), 'user: A')
+        self.assertEqual(self.studio.history(forum(1,-456)), 'user: B')
+        self.assertEqual(self.studio.history(forum(1),whole_chat=True), 'A\nB')
+        self.studio.clear(-789)
+        self.assertEqual(self.studio.history(forum(2)), '')
+
+    async def test_voice_profile_and_tone(self):
+        from studio_media import VOICE_NAME, VOICE_DIRECTION
+        self.assertEqual(VOICE_NAME,'cedar')
+        self.assertIn('masculine',VOICE_DIRECTION)
+        self.enable()
+        self.studio.media.speech=AsyncMock(return_value=b'ogg')
+        await self.post('Veritas, ovozli javob ber, uxlayapsanmi?')
+        self.studio.media.speech.assert_awaited_once()
+        self.assertIn('qitmir',self.studio.media.answer.await_args.args[0])
+        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),1)
