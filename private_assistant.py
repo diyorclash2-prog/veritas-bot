@@ -94,7 +94,7 @@ def register_private_assistant(app, ns):
         ns['ensure_user'](update.effective_user)
         await update.message.reply_text(
             f'Salom! Men {ASSISTANT_NAME}, Veritas-X ichidagi shaxsiy AI yordamchingizman. '
-            'Bugun nima qilamiz?', reply_markup=ReplyKeyboardRemove(),
+            'Bugun nima qilamiz? Slayd, rasm va ovoz uchun /studio.', reply_markup=ReplyKeyboardRemove(),
         )
         raise ApplicationHandlerStop
 
@@ -107,6 +107,8 @@ def register_private_assistant(app, ns):
         text = msg.text or msg.caption or 'Ushbu faylni tushuntirib bering.'
         with closing(database.db()) as conn:
             rows = conn.execute('SELECT mid,question,answer FROM private_veritas_turns WHERE uid=? ORDER BY mid DESC LIMIT 10',(uid,)).fetchall()
+        if not ns['v11_setting'](msg.chat.id)['memory_on']:
+            rows = []
         if rows and rows[0][0]==msg.message_id: raise ApplicationHandlerStop
         history = []
         for _,q,a in reversed(rows):
@@ -140,9 +142,15 @@ def register_private_assistant(app, ns):
                                                  reply_markup=ReplyKeyboardRemove())
                         if value: delivered.append(value)
             if not delivered: raise AIUnavailable('invalid_response')
+            if not ns['v11_setting'](msg.chat.id)['memory_on']:
+                raise ApplicationHandlerStop
+            ns['v11_memory_add'](msg.chat.id,uid,'user',text)
+            ns['v11_memory_add'](msg.chat.id,ctx.bot.id,'assistant',' '.join(delivered))
             with closing(database.db()) as conn,conn:
                 conn.execute('INSERT OR REPLACE INTO private_veritas_turns VALUES(?,?,?,?)',(uid,msg.message_id,text[:3500],'\n'.join(delivered)[:5000]))
                 conn.execute('DELETE FROM private_veritas_turns WHERE uid=? AND mid NOT IN (SELECT mid FROM private_veritas_turns WHERE uid=? ORDER BY mid DESC LIMIT 10)',(uid,uid))
+        except ApplicationHandlerStop:
+            raise
         except BudgetError as exc:
             LOG.warning('private assistant request failed: %s', exc.code)
             await msg.reply_text(exc.user_message, reply_markup=ReplyKeyboardRemove())

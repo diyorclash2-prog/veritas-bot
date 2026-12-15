@@ -17,6 +17,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from bot_runtime import OrderedUpdates, FastTranslations, PrivateAnswers, TelegramRequest
 from astra_support import CHAT_ASTRA
+from veritas_studio import register_studio
 
 try:
     from telethon import TelegramClient
@@ -353,7 +354,7 @@ def v9_init_db (  ) :
         """)
 
 def root_choice_markup (  ) :
-    return InlineKeyboardMarkup ( [[InlineKeyboardButton ( "🛡 Veritas",callback_data="root:v8" ) ],[InlineKeyboardButton ( "🎓 O‘quv • Talaba",callback_data="root:v9" ) ]])
+    return InlineKeyboardMarkup ( [[InlineKeyboardButton ( "🛡 Veritas",callback_data="root:v8" ) ],[InlineKeyboardButton ( "🎓 O‘quv • Talaba",callback_data="root:v9" ) ],[InlineKeyboardButton("✨ AI studiya",callback_data="studio:help")]])
 
 def v9_entry_markup (  ) :
     return InlineKeyboardMarkup ( [[InlineKeyboardButton ( "🏫 Maktab",callback_data="v9:inst:school" ) ],[InlineKeyboardButton ( "🏛 Institut",callback_data="v9:inst:institute" ) ,InlineKeyboardButton ( "🎓 Universitet",callback_data="v9:inst:university" ) ],[InlineKeyboardButton ( "⬅️ Veritas tanlash",callback_data="root:choose" ) ]])
@@ -3562,7 +3563,7 @@ def _openai_response_sync ( prompt ) :
             "Shaxsiy AI Premium va guruh AI obunasi alohida. Veritasda Vasatiya kutubxonasi bor: PDF/audio kitoblar, qidiruv, kategoriya, tillar, sevimlilar va kitob tahriri. "
             "Veritasda Sahih Hadislar bo‘limi, hadis qidirish/random hadis va hadis adminlari mavjud. Guruh boshqaruvida warn, mute, kick, ban, blacklist, links, lock, antiflood, report, welcome/goodbye, filter, notes, rules, faollik va TOP funksiyalari bor. "
             "Kabinetda Stars krediti bor. Telegram Gift va Telegram Premium sovg‘a qilish funksiyalari Veritas AI Premiumdan boshqa xizmat. *help yordam markazini ochadi, *ai guruh AI holati/tariflarini ko‘rsatadi. "
-            "Mavjud bo‘lmagan Veritas funksiyasini uydirmang. Aniq bilmagan sozlama bo‘lsa *help yoki menyuni tekshirishni ayting. "
+            "Slayd, rasm, ovozli javob, suhbat xulosasi va stikerni tushunish uchun /studio menyusi hamda /slayd, /rasm, /ovoz, /chat, /stiker bor. Mavjud bo‘lmagan Veritas funksiyasini uydirmang. Aniq bilmagan sozlama bo‘lsa *help yoki menyuni tekshirishni ayting. "
             "Foydalanuvchi qaysi tilda yozsa, asosan o‘sha tilda javob bering. Javob Telegram uchun aniq va ortiqcha uzun bo‘lmasin. "
             "Diniy, tibbiy, huquqiy yoki moliyaviy mavzularda noaniqlik bo‘lsa buni ochiq ayting."
         ),
@@ -3978,6 +3979,51 @@ async def vse_self_clean ( update,ctx ) :
         pass
     return True
 
+# Telegram uses a shared artificial "from" for messages posted on behalf
+# of chats. Only real senders can accrue user strikes or be restricted.
+AUTO_MUTE_UNTIL = {}
+
+
+def blocked_content(msg, chat_id, settings):
+    text = (msg.text or msg.caption or '').lower()
+    locks = json.loads(settings['locks'] or '{}') if settings else {}
+    media = media_type(msg)
+    if media and locks.get(media):
+        return True
+    if ((settings and settings['links']) or locks.get('links')) and URL_RE.search(text):
+        return True
+    return any(row['word'] in text for row in all_('SELECT word FROM blacklist WHERE chat_id=?',(chat_id,)))
+
+
+async def automatic_mute(msg, bot, minutes, reason):
+    user = msg.from_user
+    if not user or user.is_bot or msg.sender_chat:
+        return
+    key = msg.chat.id, user.id
+    ts = time.monotonic()
+    if AUTO_MUTE_UNTIL.get(key, 0) > ts:
+        return
+    # OrderedUpdates serializes each chat, including the two moderation paths.
+    try:
+        success = await bot.restrict_chat_member(msg.chat.id,user.id,ChatPermissions(can_send_messages=False),
+            until_date=datetime.now(timezone.utc)+timedelta(minutes=minutes))
+    except TelegramError:
+        return
+    if not success:
+        return
+    AUTO_MUTE_UNTIL[key] = ts + minutes*60
+    if len(AUTO_MUTE_UNTIL) > 512:
+        for old, until in list(AUTO_MUTE_UNTIL.items()):
+            if until <= ts:
+                AUTO_MUTE_UNTIL.pop(old,None)
+    FLOOD_CACHE.pop(key,None)
+    try:
+        await bot.send_message(msg.chat.id, f'{user.first_name} {reason} sababli {minutes} daqiqaga cheklandi.',
+                               message_thread_id=msg.message_thread_id if msg.chat.is_forum else None)
+    except TelegramError:
+        pass
+
+
 async def passive ( update,ctx ) :
     msg=update.effective_message; u=update.effective_user; chat=update.effective_chat
     if msg and u and not u.is_bot and chat and chat.type in ("group","supergroup" ) :
@@ -4006,33 +4052,33 @@ async def passive ( update,ctx ) :
     if await vse_self_clean ( update,ctx ) : return
     if await _check_rebus_answer ( update,ctx ) : return
     if await _start_group_rebus_flow ( update,ctx ) : return
-    if await group_ai_reply ( update,ctx ) : return
-    if await protected ( ctx.bot,chat.id,u.id) or one ( "SELECT 1 FROM approved WHERE chat_id=? AND user_id=?", ( chat.id,u.id )  ) : return
+    studio = ctx.application.bot_data.get('studio')
+    request = getattr(ctx, 'studio_request', None)
+    if not request and await group_ai_reply ( update,ctx ) : return
+    if await protected ( ctx.bot,chat.id,u.id) or one ( "SELECT 1 FROM approved WHERE chat_id=? AND user_id=?", ( chat.id,u.id )  ) :
+        if studio:
+            await studio.group(update,ctx)
+        return
     g=one ( "SELECT * FROM groups WHERE chat_id=?", ( chat.id, ) )
     text= ( msg.text or msg.caption or "" ) .lower ( )
-    for r in all_ ( "SELECT word FROM blacklist WHERE chat_id=?", ( chat.id, )  ) :
-        if r["word"] in text:
-            try: await msg.delete ( )
-            except TelegramError: pass
+    if blocked_content(msg,chat.id,g):
+        await rose_delete(msg)
+        return
+    if g and g['antiflood']:
+        key = chat.id, u.id
+        ts = msg.date.timestamp()
+        # A backlog received after a restart is not a live burst.
+        recent = [(t,mid) for t,mid in FLOOD_CACHE.get(key,()) if 0 <= ts-t <= 8]
+        if not any(mid == msg.message_id for _,mid in recent):
+            recent.append((ts,msg.message_id))
+        FLOOD_CACHE[key] = recent
+        if len(recent) > g['flood_limit']:
+            FLOOD_CACHE.pop(key,None)
+            await automatic_mute(msg,ctx.bot,1,'juda tez xabar yuborgani')
             return
-    if g and g["links"] and URL_RE.search ( text ) :
-        try: await msg.delete ( )
-        except TelegramError: pass
-        return
-    d=json.loads ( g["locks"] or "{}") if g else {}
-    mt=media_type ( msg)
-    if (mt and d.get ( mt ) ) or (d.get ( "links") and URL_RE.search ( text )  ) :
-        try: await msg.delete ( )
-        except TelegramError: pass
-        return
-    if g and g["antiflood"]:
-        k= ( chat.id,u.id ) ; arr=[x for x in FLOOD_CACHE.get ( k,[]) if now (  ) -x<=8]; arr.append ( now (  )  ) ; FLOOD_CACHE[k]=arr
-        if len ( arr ) >g["flood_limit"]:
-            try:
-                await ctx.bot.restrict_chat_member ( chat.id,u.id,ChatPermissions ( can_send_messages=False ) ,until_date=datetime.now ( timezone.utc ) +timedelta ( minutes=1 ) )
-                await msg.reply_text ( f"🌊 {u.first_name}: flood sabab 1 daqiqa mute.")
-            except TelegramError: pass
-            FLOOD_CACHE[k]=[]
+    if studio:
+        await studio.group(update,ctx)
+        if request:
             return
     if msg.text and msg.text.startswith ( "#" ) :
         name=msg.text[1:].split (  ) [0].lower ( )
@@ -4248,6 +4294,7 @@ async def callback ( update,ctx ) :
         else:
             kb=InlineKeyboardMarkup ( [[InlineKeyboardButton ( "💎 10 ⭐ — 30 kun",callback_data="aipbuy" ) ],[InlineKeyboardButton ( "⬅️ Orqaga",callback_data="home" ) ]] )
             price_text="Premium narxi: 10 ⭐ / 30 kun."
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("✨ AI studiya",callback_data="studio:help")],*kb.inline_keyboard])
         return await q.edit_message_text ( f"🤖 VERITAS AI — SHAXSIY YORDAMCHI\n\n{status}\n\n{price_text}\nFaol bo‘lsa botga oddiy xabar yozishingiz kifoya.",reply_markup=kb )
 
     if d=="aiptrial":
@@ -4906,25 +4953,42 @@ _original_passive=passive
 async def passive ( update,ctx ) :
     msg=update.effective_message; chat=update.effective_chat; u=update.effective_user
     # Discussion kanal avtomatik forwardini Rose ham, oddiy passive ham o‘chirmasin.
-    if msg and getattr ( msg,'is_automatic_forward',False ) :return
-    if msg and chat and u and not u.is_bot and chat.type in ('group','supergroup' ) :
-        ensure_group ( chat ) ; rr=rose_row ( chat.id)
-        if not await protected ( ctx.bot,chat.id,u.id) and not one ( 'SELECT 1 FROM approved WHERE chat_id=? AND user_id=?', ( chat.id,u.id )  ) :
-            kind=rose_content_kind ( msg)
-            if kind and rr[f'lock_{kind}']:
-                await rose_delete ( msg ) ; return
-            txt= ( msg.text or msg.caption or '' ) .strip (  ) .lower ( )
-            if rr['anti_repeat'] and txt:
-                key= ( chat.id,u.id,txt[:500] ) ; ts=now (  ) ; arr=[x for x in ROSE_REPEAT_CACHE.get ( key,[]) if ts-x<=rr['repeat_window']]; arr.append ( ts ) ; ROSE_REPEAT_CACHE[key]=arr
-                if len ( arr ) >=rr['repeat_limit']:
-                    await rose_delete ( msg)
-                    try: await ctx.bot.restrict_chat_member ( chat.id,u.id,ChatPermissions ( can_send_messages=False ) ,until_date=datetime.now ( timezone.utc ) +timedelta ( minutes=2 )  ) ; await ctx.bot.send_message ( chat.id,f'🔁 {u.first_name}: takroriy spam sabab 2 daqiqa mute.')
-                    except TelegramError: pass
-                    ROSE_REPEAT_CACHE[key]=[]; return
+    if not msg or not chat or chat.type not in ('group','supergroup') or msg.is_automatic_forward:
+        return
+    if msg.sender_chat:
+        if msg.sender_chat.id != chat.id:
+            ensure_group(chat)
+            settings = one("SELECT * FROM groups WHERE chat_id=?", (chat.id,))
+            if blocked_content(msg,chat.id,settings):
+                await rose_delete(msg)
+        return
+    if not u or u.is_bot or not update.message:
+        return
+    ensure_group(chat)
+    rr=rose_row(chat.id)
+    if not await protected(ctx.bot,chat.id,u.id) and not one('SELECT 1 FROM approved WHERE chat_id=? AND user_id=?',(chat.id,u.id)):
+        kind=rose_content_kind(msg)
+        if kind and rr[f'lock_{kind}']:
+            await rose_delete(msg)
+            return
+        txt=(msg.text or msg.caption or '').strip().lower()
+        if rr['anti_repeat'] and txt:
+            key=chat.id,u.id,txt[:500]
+            ts=msg.date.timestamp()
+            recent=[(t,mid) for t,mid in ROSE_REPEAT_CACHE.get(key,()) if 0 <= ts-t <= rr['repeat_window']]
+            if not any(mid == msg.message_id for _,mid in recent):
+                recent.append((ts,msg.message_id))
+            ROSE_REPEAT_CACHE[key]=recent
+            if len(recent)>=rr['repeat_limit']:
+                ROSE_REPEAT_CACHE.pop(key,None)
+                await rose_delete(msg)
+                await automatic_mute(msg,ctx.bot,2,'takroriy spam')
+                return
     # Mazgila AI tarmoq chaqiruvi umumiy group handlerni kutdirib qo‘ymasligi uchun
     # alohida taskda ishlaydi. Rose media/anti-repeat tekshiruvlari yuqorida avval bajariladi.
     try:
-        asyncio.create_task ( mazgila_maybe_reply ( update,ctx ) )
+        if not getattr(ctx,'studio_request',None):
+            asyncio.create_task ( mazgila_maybe_reply ( update,ctx ) )
     except Exception:
         log.exception ( 'mazgila passive schedule failed')
     return await _original_passive ( update,ctx)
@@ -5540,6 +5604,7 @@ async def group_poster_command ( update,ctx,args ) :
 
 _bayram_old_star_router=star_text_router
 async def star_text_router ( update,ctx ) :
+    if getattr(ctx,'studio_request',None):return
     msg=update.effective_message
     raw= ( msg.text or '' ) .strip ( ) if msg else ''; low=raw.lower ( )
     if low in ('*til','*lang','*language' ) : return await group_lang_command ( update,ctx)
@@ -6127,7 +6192,7 @@ async def v11_commands ( update,ctx ) :
     if cmd=='*aiyordam':
         await msg.reply_text ( '🤖 VERITAS AI\n\n'
             '*aixotira on/off/clear — shu chat xotirasi\n*aisuhbat on/off — tabiiy suhbat\n'
-            '*kitobai ID savol — kitobdan javob\n\n'
+            '*kitobai ID savol — kitobdan javob\n/studio — slayd, rasm, ovoz va stiker\n\n'
             'Guruh AI obunasi: *ai.' ) ;raise _V11HandlerStop
     if cmd=='*aixotira':
         if chat.type!='private' and not await can_manage ( ctx.bot,chat.id,user.id ) :
@@ -6136,7 +6201,11 @@ async def v11_commands ( update,ctx ) :
         if value not in ('on','off','clear' ) :
             await msg.reply_text ( '*aixotira on / off / clear' ) ;raise _V11HandlerStop
         v11_setting ( chat.id)
-        if value in ('off','clear' ) :execute ( 'DELETE FROM v11_memory WHERE chat_id=?', ( chat.id, ) )
+        if value in ('off','clear'):
+            execute('DELETE FROM v11_memory WHERE chat_id=?',(chat.id,))
+            ctx.application.bot_data['studio'].clear(chat.id)
+            if chat.type=='private' and one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_veritas_turns'"):
+                execute('DELETE FROM private_veritas_turns WHERE uid=?',(user.id,))
         if value!='clear':execute ( 'UPDATE v11_chat_settings SET memory_on=? WHERE chat_id=?', ( int ( value=='on' ) ,chat.id ) )
         await msg.reply_text ( {'on':'✅ Shu chat xotirasi yoqildi.','off':'🧹 Shu chat xotirasi o‘chirildi va tozalandi.','clear':'🧹 Shu chat xotirasi tozalandi.'}[value] ) ;raise _V11HandlerStop
     if cmd=='*kitobai':
@@ -6230,10 +6299,15 @@ async def v11_observe ( update,ctx ) :
     msg=update.message;chat=update.effective_chat;user=update.effective_user
     if not msg or not user or user.is_bot or msg.sender_chat or not chat or chat.type not in ('group','supergroup') or not msg.text:return
     text=msg.text.strip ( )
-    if text.startswith (  ( '*','/' ) ) or len ( text ) <8 or msg.reply_to_message :return
+    if text.startswith(('*','/')) or not text or getattr(ctx,'studio_request',None):return
+    if msg.reply_to_message and msg.reply_to_message.from_user and msg.reply_to_message.from_user.id == ctx.bot.id:return
     if chat.id==LIBRARY_AUTO_CHAT_ID or re.search ( r'\bveritas\s+.*yukla',text,re.I ) :return
     settings=v11_setting ( chat.id)
+    if chat.is_forum:
+        ctx.application.bot_data['studio'].remember(msg,user.id,'user',f'{user.first_name}: {text}')
+        return
     v11_memory_add ( chat.id,user.id,'user',f'{user.first_name}: {text}')
+    if len(text)<8 or msg.reply_to_message:return
     activity=[x for x in V11_ACTIVITY.get ( chat.id,[]) if now (  ) -x[0]<300]
     activity.append (  ( now (  ) ,user.id )  ) ;V11_ACTIVITY[chat.id]=activity[-40:]
     if not ai_group_active ( chat.id) or not OPENAI_API_KEY or chat.id in V11_CHAT_BUSY:return
@@ -6421,6 +6495,7 @@ async def v12_process ( update,ctx,candidates,manager,is_bot_reply ) :
         V12_PENDING.discard ( marker ) ;V12_BUSY.discard (  ( chat.id,user.id ) )
 
 async def v12_natural_commands ( update,ctx ) :
+    if getattr(ctx,'studio_request',None):return
     msg=update.message;chat=update.effective_chat;user=update.effective_user
     if not msg or not chat or chat.type not in ('group','supergroup') or not user or user.is_bot or msg.sender_chat or not msg.text:return
     text=msg.text.strip ( )
@@ -7100,6 +7175,8 @@ async def _group_send_book_file ( msg,ctx,book ) :
     return False
 
 async def group_book_request_handler ( update,ctx ) :
+    if getattr(ctx,'studio_request',None) and ctx.studio_request[0] != 'talk':return
+    # Dedicated file requests must not be interpreted as library lookups.
     msg=update.effective_message;chat=update.effective_chat;user=update.effective_user
     if not msg or not chat or chat.type not in ('group','supergroup') or not user or user.is_bot or not msg.text:return
     if msg.sender_chat:return
@@ -7308,6 +7385,7 @@ async def greenlezard_group_engage ( ctx,chat_id,msg,user_id ) :
             log.exception ( 'GreenLezard group engagement failed chat=%s',chat_id)
 
 async def greenlezard_group_observer ( update,ctx ) :
+    if getattr(ctx,'studio_request',None):return
     msg=update.effective_message;chat=update.effective_chat;user=update.effective_user
     if not msg or not chat or not user or user.is_bot or chat.type not in ('group','supergroup' ) :
         return
@@ -7561,6 +7639,7 @@ def main (  ) :
     register_learning(app, DB_PATH, globals())
     from bot_navigation import register_navigation
     register_navigation(app, globals())
+    register_studio(app, globals())
     app.add_error_handler ( error_handler)
     if os.getenv('VERITAS_CHAT_CHECK') == '1' and app.job_queue:
         app.job_queue.run_once(check_chat_connection, when=5)
