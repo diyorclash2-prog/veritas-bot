@@ -90,8 +90,9 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         self.api.answer.assert_awaited_once()
         self.assertNotIn("Boshqa mavzu",self.api.answer.await_args.args[1])
         self.assertNotIn("Synthetic",self.api.answer.await_args.args[1])
-        self.api.speech.assert_awaited_once_with(FM)
-        voice,=self.calls('sendVoice')
+        self.api.speech.assert_not_awaited()
+        voice,=[m for m in self.calls("sendMessage") if "Matnli efir" in m["text"]]
+        self.assertIn(FM,voice["text"])
         self.assertTrue(voice['disable_notification'])
         self.assertEqual(voice['message_thread_id'],12)
         self.assertEqual(voice['chat_id'],-789)
@@ -219,7 +220,7 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         await self.send('/fm Bugun hamma choy ichib kitob o‘qidi')
         await self.settle()
         self.assertNotIn('Ali',self.api.answer.await_args.args[1])
-        self.assertEqual(len(self.calls('sendVoice')),2)
+        self.assertFalse(self.calls('sendVoice'))
         self.api.answer.return_value=MEME
         await self.post("Veritas, mem qil",quoted='Bir bob deb tong ottirdim')
         self.api.image.assert_awaited_once()
@@ -235,7 +236,6 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         await self.discussion(users=(201,202,203))
         self.assertFalse(self.calls("sendMessage"))
         self.api.answer.return_value=FM
-        self.api.speech.side_effect=OSError()
         self.time+=1800
         await self.social.tick(self.ctx)
         await self.settle()
@@ -264,7 +264,8 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         self.m.AI_RATE_CACHE.clear()
         self.api.answer.return_value=MEME
         await self.post("/mem@offline_bot Dushanba va budilnik")
-        self.assertEqual(len(self.calls("sendVoice")),1)
+        self.assertFalse(self.calls("sendVoice"))
+        self.assertTrue(any("Matnli efir" in m["text"] for m in self.calls("sendMessage")))
         self.assertEqual(len(self.calls("sendPhoto")),1)
 
     async def test_profile_and_memory_off_cancel_private_learning(self):

@@ -3563,7 +3563,7 @@ def _openai_response_sync ( prompt ) :
             "Shaxsiy AI Premium va guruh AI obunasi alohida. Veritasda Vasatiya kutubxonasi bor: PDF/audio kitoblar, qidiruv, kategoriya, tillar, sevimlilar va kitob tahriri. "
             "Veritasda Sahih Hadislar bo‘limi, hadis qidirish/random hadis va hadis adminlari mavjud. Guruh boshqaruvida warn, mute, kick, ban, blacklist, links, lock, antiflood, report, welcome/goodbye, filter, notes, rules, faollik va TOP funksiyalari bor. "
             "Kabinetda Stars krediti bor. Telegram Gift va Telegram Premium sovg‘a qilish funksiyalari Veritas AI Premiumdan boshqa xizmat. *help yordam markazini ochadi, *ai guruh AI holati/tariflarini ko‘rsatadi. "
-            "Slayd, rasm, ovozli javob, suhbat xulosasi va stikerni tushunish uchun /studio menyusi hamda /slayd, /rasm, /ovoz, /chat, /stiker bor. Mavjud bo‘lmagan Veritas funksiyasini uydirmang. Aniq bilmagan sozlama bo‘lsa *help yoki menyuni tekshirishni ayting. "
+            "Slayd, rasm, suhbat xulosasi va stikerni tushunish uchun /studio menyusi hamda /slayd, /rasm, /chat, /stiker bor. Mavjud bo‘lmagan Veritas funksiyasini uydirmang. Aniq bilmagan sozlama bo‘lsa *help yoki menyuni tekshirishni ayting. "
             "Foydalanuvchi qaysi tilda yozsa, asosan o‘sha tilda javob bering. Javob Telegram uchun aniq va ortiqcha uzun bo‘lmasin. "
             "Diniy, tibbiy, huquqiy yoki moliyaviy mavzularda noaniqlik bo‘lsa buni ochiq ayting."
         ),
@@ -6199,7 +6199,7 @@ async def v11_commands ( update,ctx ) :
     if cmd=='*aiyordam':
         await msg.reply_text ( '🤖 VERITAS AI\n\n'
             '*aixotira on/off/clear — shu chat xotirasi\n*aisuhbat on/off — tabiiy suhbat\n'
-            '*kitobai ID savol — kitobdan javob\n/studio — slayd, rasm, ovoz va stiker\n\n'
+            '*kitobai ID savol — kitobdan javob\n/studio — slayd, rasm va stiker\n\n'
             '/fm — kun efiri · /mem — mem · /xarakter — shaxsiy uslub\n'
             '/ijtimoiy — avtomatik chiqishlar\nGuruh AI obunasi: *ai.' ) ;raise _V11HandlerStop
     if cmd=='*aixotira':

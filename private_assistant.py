@@ -96,7 +96,7 @@ def register_private_assistant(app, ns):
         ns['ensure_user'](update.effective_user)
         await update.message.reply_text(
             f'Salom! Men {ASSISTANT_NAME}, Veritas-X ichidagi shaxsiy AI yordamchingizman. '
-            'Bugun nima qilamiz? Slayd, rasm va ovoz uchun /studio.', reply_markup=ReplyKeyboardRemove(),
+            'Bugun nima qilamiz? Slayd, rasm va suhbat xulosasi uchun /studio.', reply_markup=ReplyKeyboardRemove(),
         )
         raise ApplicationHandlerStop
 

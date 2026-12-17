@@ -5,13 +5,12 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch, Mock
 
-import av
 from PIL import Image
 from pptx import Presentation
 from telegram import Update
 import test_bot_navigation_learning as existing
 from studio_deck import parse_plan, render_deck, slide_count
-from studio_media import for_vision, to_ogg, visual, Media, UserHint
+from studio_media import for_vision, visual, Media, UserHint
 from veritas_studio import select, natural, prompt_missing
 
 
@@ -19,10 +18,10 @@ class StudioTests(unittest.TestCase):
     def test_real_language(self):
         for prompt,kind in [('Bahor haqida slayt yasabber','deck'),('5ta slayd kerak','deck'),
                             ('Oq quyonni chizibber','image'),('Oy rasmini chiz','image'),
-                            ('Gul suratini yarat','image'),('Ovozli xabar yubor','voice'),
-                            ('Ovozda aytib ber','voice'),('Chatda nima bo‘ldi?','chat'),
+                            ('Gul suratini yarat','image'),('Ovozli xabar yubor','talk'),
+                            ('Ovozda aytib ber','talk'),('Chatda nima bo‘ldi?','chat'),
                             ('rasm chizma',None),('Bu rasmda kim?',None),
-                            ('Menga slayd kerak emas',None),('Rasmiy xat yozib ber',None),('Nima uchun oy yorug‘? Ovozli ayt','voice')]:
+                            ('Menga slayd kerak emas',None),('Rasmiy xat yozib ber',None),('Nima uchun oy yorug‘? Ovozli ayt','talk')]:
             self.assertEqual(natural(prompt),kind,prompt)
         self.assertTrue(prompt_missing('deck','Menga 5ta slayd kerak'))
         self.assertFalse(prompt_missing('deck','Yer haqida 3 ta slayd'))
@@ -56,11 +55,6 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(len(deck.slides),5)
         for n,slide in enumerate(deck.slides):
             self.assertIn('Sahifa '+str(n),[s.text for s in slide.shapes if s.has_text_frame])
-
-    def test_telegram_voice_codec(self):
-        with av.open(io.BytesIO(to_ogg(bytes(48000)))) as f:
-            self.assertEqual(f.streams.audio[0].codec_context.name.strip('lib'),'opus')
-            self.assertTrue(list(f.decode(audio=0)))
 
     def test_webp_sticker_normalizes_to_jpeg(self):
         out=io.BytesIO()
@@ -127,7 +121,7 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         self.studio.media.speech=AsyncMock(return_value=b'fake_voice')
         await self.send('/ovoz Qandaysan?')
         await self.settle()
-        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),1)
+        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),0)
         self.bot_module.AI_RATE_CACHE.clear()
         await self.send('/chat')
         await self.settle()
@@ -177,7 +171,7 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         await self.app.process_update(Update.de_json({'update_id':self.sequence,'message':m},self.app.bot))
         await self.settle()
 
-    async def test_voice_input_uses_one_ogg_answer(self):
+    async def test_voice_input_uses_text_answer(self):
         self.bot_module.AI_RATE_CACHE.clear()
         media=self.studio.media
         media.key='offline'
@@ -186,8 +180,9 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         media.speech=AsyncMock(return_value=b'OggS')
         await self.incoming({'voice':{'file_id':'F','file_unique_id':'U','duration':3}})
         self.assertIn('Quyosh qanday yulduz?',media.answer.await_args.args[1])
-        media.speech.assert_awaited_once()
-        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),1)
+        media.speech.assert_not_awaited()
+        self.assertTrue(any(e=="sendMessage" and d.get("text")=="Quyosh sariq mitti yulduz." for e,d in self.request.calls))
+        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),0)
 
     async def test_sticker_vision_in_dispatch(self):
         self.bot_module.AI_RATE_CACHE.clear()
@@ -383,12 +378,9 @@ class ChannelChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.studio.history(forum(2)), '')
 
     async def test_voice_profile_and_tone(self):
-        from studio_media import VOICE_NAME, VOICE_DIRECTION
-        self.assertEqual(VOICE_NAME,'cedar')
-        self.assertIn('masculine',VOICE_DIRECTION)
         self.enable()
         self.studio.media.speech=AsyncMock(return_value=b'ogg')
         await self.post('Veritas, ovozli javob ber, uxlayapsanmi?')
-        self.studio.media.speech.assert_awaited_once()
+        self.studio.media.speech.assert_not_awaited()
         self.assertIn('qitmir',self.studio.media.answer.await_args.args[0])
-        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),1)
+        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),0)

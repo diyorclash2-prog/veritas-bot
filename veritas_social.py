@@ -14,7 +14,7 @@ LOG = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Tashkent")
 COMMANDS = {"fm": "fm", "mem": "meme", "meme": "meme", "xarakter": "profile",
             "ijtimoiy": "social"}
-HELP = """📻 /fm — bugungi suhbatdan ovozli efir
+HELP = """📻 /fm — bugungi suhbatdan matnli efir
 😏 /mem — biror gapga javoban yozing yoki mavzu bering
 🧠 /xarakter — siz haqingizda nimani esladim?
 ⚙️ /ijtimoiy — guruh sozlamalari"""
@@ -371,18 +371,8 @@ class Social:
         if reply_to:
             opts["reply_parameters"] = ReplyParameters(message_id=reply_to,allow_sending_without_reply=True)
         if kind=="fm":
-            try:
-                voice = await self.studio.media.speech(answer)
-            except BudgetError:
-                raise
-            except Exception as exc:
-                LOG.warning("SOCIAL FM speech failed type=%s",type(exc).__name__)
-                if current():
-                    await bot.send_message(text="📻 Veritas FM · Matnli efir\n\n"+answer,**opts)
-            else:
-                if current():
-                    await bot.send_voice(voice=voice,filename="Veritas-FM.ogg",
-                        caption="📻 Veritas FM · Kun efiri\n🎙 Sun’iy intellekt ovozi",**opts)
+            if current():
+                await bot.send_message(text="📻 Veritas FM · Matnli efir\\n\\n"+answer,**opts)
         elif kind=="meme":
             prompt = meme_prompt(answer)
             if not prompt:
