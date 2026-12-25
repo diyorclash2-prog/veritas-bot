@@ -1,5 +1,8 @@
-"""Exercise legacy image actions through Telegram's real dispatch, offline."""
+"""Block free-form drawing, preserve scoped creative features and voice input."""
 import unittest
+from io import BytesIO
+from PIL import Image
+from veritas_print import clues, poster, rebus
 from unittest.mock import AsyncMock, patch
 
 from telegram import Update
@@ -35,7 +38,6 @@ class LegacyMediaShutdown(unittest.IsolatedAsyncioTestCase):
         self.media.answer.assert_not_called()
         self.media.image.assert_not_called()
         self.assertFalse(self.errors)
-        self.assertFalse(any(name == "sendPhoto" for name, _ in self.request.calls))
 
     async def group(self, text, *, reply=False, uid=101):
         self.sequence += 1
@@ -55,47 +57,32 @@ class LegacyMediaShutdown(unittest.IsolatedAsyncioTestCase):
         )
         return self.request.calls[start:]
 
-    def assert_disabled(self, calls):
-        texts = [data["text"] for _, data in calls if data.get("text")]
-        self.assertTrue(any(studio_media.IMAGE_OFF in text for text in texts), texts)
-        for _, data in calls:
-            self.assertNotIn("rebus:start", str(data.get("reply_markup")))
-            self.assertNotIn("poster:make", str(data.get("reply_markup")))
-
-    async def test_old_poster_buttons_and_group_command_skip_paid_preparation(self):
-        self.m.execute(
-            "INSERT INTO ai_news_posts(id,creator_id,uz_text,created_at) VALUES(7,101,'Draft',1)"
-        )
+    async def test_posters_use_authorized_drafts_and_local_layouts(self):
         with patch.object(self.m, "ai_news_prepare", AsyncMock()) as prepare:
-            self.assert_disabled(await self.group("*poster E’lon"))
+            await self.group("*poster Yakshanba kuni kitobxonlar uchrashuvi")
             prepare.assert_not_called()
-        for action in ("poster:styles:7", "poster:make:7:gold"):
-            with self.subTest(action=action):
-                self.assert_disabled(await self.send(callback=action))
-        posts = self.m.all_("SELECT id,uz_text,status FROM ai_news_posts")
-        self.assertEqual([tuple(row) for row in posts], [(7, "Draft", "draft")])
+        post = self.m.one("SELECT * FROM ai_news_posts")
+        self.assertEqual(post["target_chat_id"], -789)
+        self.assertIn("kitobxonlar", post["uz_text"])
+        calls = await self.send(callback="poster:styles:"+str(post["id"]))
+        self.assertIn("poster:make:", str(calls))
+        with patch.object(self.m, "can_manage", AsyncMock(return_value=False)):
+            bad = await self.send(callback=f"poster:make:{post['id']}:gold",uid=202)
+        self.assertNotIn("sendPhoto", str(bad))
         self.assertFalse(self.m.one("SELECT 1 FROM ai_news_posters"))
 
-    async def test_obsolete_keyboards_cannot_start_a_rebus_session(self):
-        self.assert_disabled(await self.send("🧩 Rebus"))
-        self.assert_disabled(await self.send(callback="rebus:start"))
-        self.assert_disabled(await self.group("*rebus", reply=True))
-        self.assertNotIn(101, self.m.STATE)
-        self.assertFalse(self.m.one("SELECT 1 FROM rebus_sessions"))
+    async def test_rebus_start_and_correct_input_are_restored(self):
+        self.assertIn("rebus:start",str(await self.send("🧩 Rebus")))
+        self.assertIn("REBUS",str(await self.send(callback="rebus:start")))
+        await self.group("*rebus",reply=True)
+        self.assertEqual(self.m.STATE[101]["mode"],"rebus_group_count")
+        await self.send("2")
+        await self.send("   ")
+        self.assertEqual(self.m.STATE[101]["answers"],[])
+        await self.send("Kitob")
+        self.assertEqual(self.m.STATE[101]["answers"],["Kitob"])
 
-    async def test_pending_rebus_input_is_consumed_without_falling_back_to_chat(self):
-        for mode in ("rebus_group_count", "rebus_group_answers", "rebus_topic"):
-            with self.subTest(mode=mode):
-                self.m.STATE[101] = {
-                    "mode": mode, "group_id": -789, "target_chat_id": -789,
-                    "channel_id": -789, "count": 1, "answers": [],
-                }
-                self.assert_disabled(await self.send("1" if mode == "rebus_group_count" else "Olma"))
-                self.assertNotIn(101, self.m.STATE)
-        self.assertFalse(self.m.one("SELECT 1 FROM rebus_sessions"))
-        self.assertFalse(self.m.one("SELECT 1 FROM rebuses"))
-
-    async def test_finishing_an_existing_rebus_never_launches_another_drawing(self):
+    async def test_local_rebus_scores_and_advances(self):
         with self.m.db() as db:
             db.executescript("""
                 INSERT INTO rebuses(id,creator_id,channel_id,answer_group_id,answer,answer_norm,created_at)
@@ -105,43 +92,45 @@ class LegacyMediaShutdown(unittest.IsolatedAsyncioTestCase):
                 INSERT INTO rebus_session_items(session_id,item_no,answer,rebus_id,status)
                   VALUES(4,1,'Olma',3,'active'),(4,2,'Nok',0,'waiting');
             """)
-        await self.group("Olma", uid=202)
-        self.assertEqual(self.m.one("SELECT winner_id FROM rebuses WHERE id=3")[0], 202)
-        self.assertEqual(self.m.one("SELECT wins FROM rebus_session_scores WHERE user_id=202")[0], 1)
-        self.assertNotEqual(self.m.one("SELECT status FROM rebus_sessions WHERE id=4")[0], "active")
-        self.assertEqual(self.m.one("SELECT COUNT(*) FROM rebuses")[0], 1)
+        import asyncio
+        with patch.object(self.m,"_launch_session_item",new_callable=AsyncMock) as next_round:
+            await self.group("Olma",uid=202)
+            await asyncio.sleep(0)
+            next_round.assert_awaited_once()
+            self.assertEqual(next_round.await_args.args[1:],(4,2))
+        self.assertEqual(self.m.one("SELECT winner_id FROM rebuses WHERE id=3")[0],202)
+        self.assertEqual(self.m.one("SELECT wins FROM rebus_session_scores WHERE user_id=202")[0],1)
 
-    async def test_menus_keep_text_news_and_hide_generated_images(self):
-        for markup in (
-            self.m.veritas_global_keyboard(), self.m.main_menu_markup(101),
-            self.m.main_menu_markup(202), self.m.help_home_markup(),
-        ):
-            self.assertNotIn("rebus", markup.to_json().lower())
-        for builder, target in (
-            (self.m.ai_news_preview_markup, "broadcast_all:5"),
-            (self.m.ai_news_ready_markup, "broadcast_all:5"),
-            (self.m.ai_news_group_preview_markup, "news:sendgroup:5"),
-            (self.m.ai_news_group_ready_markup, "news:sendgroup:5"),
-        ):
-            menu = builder(5).to_json()
-            self.assertNotIn("poster:", menu)
-            self.assertIn(target, menu)
+
+class LocalDesigns(unittest.TestCase):
+    def test_local_styles_and_puzzle_solutions(self):
+        for style in ("gold","books","islam","school","auto"):
+            image = poster("Kitobxonlar uchrashuvi\nBugun soat 20:00 da kutib qolamiz.",style)
+            with Image.open(BytesIO(image)) as painted:
+                self.assertEqual(painted.size,(1080,1350))
+        for word in ("Olma","O‘ZBEKISTON","Ona yurt","Салом","Tasavvur qilganimdan ham ajoyib"):
+            text, parts, hint = clues(word)
+            if hint.startswith("Raqam"):
+                self.assertEqual("".join(w[i-1] for w,i in parts),text.upper())
+            else:
+                self.assertEqual("".join(w[::-1] for w,i in sorted(parts,key=lambda p:p[1])),text)
+            with Image.open(BytesIO(rebus(word)[2])) as image:
+                self.assertEqual(image.format,"PNG")
+        with self.assertRaises(ValueError):
+            clues(" ")
 
 
 class MediaIntentTests(unittest.TestCase):
     def test_disabled_requests_and_visual_analysis(self):
-        for phrase in ("Dengiz chiz", "Oq quyonni chizibber", "Stikerga aylantir",
-                       "Kulgili mem yasab ber", "Komiks qilib ber", "Bayroq yarat",
+        for phrase in ("Dengiz chiz", "Oq quyonni chizibber", "Menga rasim yasab ber",
                        "Нарисуй рассвет", "Please generate an image of a city"):
             with self.subTest(phrase=phrase):
                 self.assertEqual(studio_media.disabled_request(phrase), studio_media.IMAGE_OFF)
-        for phrase in ("Ovozli o‘qib ber", "Avdiyo qilib ber", "Ovozni matnga aylantir",
-                       "Read aloud", "Ответь голосом"):
-            with self.subTest(phrase=phrase):
-                self.assertEqual(studio_media.disabled_request(phrase), studio_media.AUDIO_OFF)
         for phrase in ("Rasmdagi matnni o‘qib ber", "Stikerni tahlil qil", "Rasmni tasvirlab ber",
+                       "Rasmdagi misolni yechib ber", "Suratdan hikoya yozib ber", "Rasmni matnga o‘girib ber",
+                       "How to draw a smile?", "Qanday chizib o‘rganaman?",
                        "Rasmiy xat yozib ber", "Rasm chizma", "Rasmni tarjima qilib ber",
-                       "Ovoz berish tartibi qanday?", "Audio kitob nima?"):
+                       "Ovozli o‘qib ber","Mem yasab ber","Komiks qilib ber","Audio kitob nima?"):
             with self.subTest(phrase=phrase):
                 self.assertIsNone(studio_media.disabled_request(phrase))
 
@@ -159,8 +148,6 @@ class PrivateMediaShutdown(unittest.IsolatedAsyncioTestCase):
              patch.object(self.bot_module, "_i18n_translate_sync", side_effect=AssertionError) as translate, \
              patch.object(self.bot_module, "chat_lang", return_value="ru"):
             for n, (name, caption, expected) in enumerate([
-                ("voice.OGG", "", studio_media.AUDIO_OFF),
-                ("file.txt", "Ovozli xabar qilib ber", studio_media.AUDIO_OFF),
                 ("file.pdf", "Rasm chiz", studio_media.IMAGE_OFF),
             ], 1):
                 self.request.calls.clear()

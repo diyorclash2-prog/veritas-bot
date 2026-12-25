@@ -1,30 +1,33 @@
-"""Offline consent, scoping and legacy sticker tests for group quotes."""
+"""Offline consent, scoping and media tests for the comic workshop."""
 
+import asyncio
+import io
 import sqlite3
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
-from studio_media import IMAGE_OFF
+from PIL import Image
+
 from veritas_comic import LIFETIME, Comic
 from veritas_social import Social
 
 
 def message(text="Bir bob deb tong ottirdim 😂", uid=12, cid=-21, topic=4, reply=None, **flags):
-    values = dict(
-        chat=NS(id=cid, type="supergroup", is_forum=True),
-        message_thread_id=topic,
-        text=text,
-        caption=None,
-        message_id=22,
-        from_user=NS(id=uid, is_bot=False),
-        sender_chat=None,
-        forward_origin=None,
-        is_automatic_forward=False,
-        has_protected_content=False,
-        reply_to_message=reply,
-        reply_text=AsyncMock(),
-    )
+    values = {
+        "chat": NS(id=cid, type="supergroup", is_forum=True),
+        "message_thread_id": topic,
+        "text": text,
+        "caption": None,
+        "message_id": 22,
+        "from_user": NS(id=uid, is_bot=False),
+        "sender_chat": None,
+        "forward_origin": None,
+        "is_automatic_forward": False,
+        "has_protected_content": False,
+        "reply_to_message": reply,
+        "reply_text": AsyncMock(),
+    }
     return NS(**{**values, **flags})
 
 
@@ -40,23 +43,31 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
         self.active = True
         self.allowed = set()
         self.lock = {"lock_photo": 0, "lock_sticker": 0}
-        self.settings = dict(memory_on=1, natural_on=1)
-        ns = dict(
-            db=lambda: db,
-            now=lambda: self.now,
-            execute=db.execute,
-            one=lambda *a: db.execute(*a).fetchone(),
-            all_=lambda *a: db.execute(*a).fetchall(),
-            v11_setting=lambda cid: self.settings,
-            ai_group_active=lambda cid: self.active,
-            ai_rate_ok=lambda *a: True,
-            rose_row=lambda cid: self.lock,
+        self.settings = {"memory_on": 1, "natural_on": 1}
+        ns = {
+            "db": lambda: db,
+            "now": lambda: self.now,
+            "execute": db.execute,
+            "one": lambda *a: db.execute(*a).fetchone(),
+            "all_": lambda *a: db.execute(*a).fetchall(),
+            "v11_setting": lambda cid: self.settings,
+            "ai_group_active": lambda cid: self.active,
+            "ai_rate_ok": lambda *a: True,
+            "rose_row": lambda cid: self.lock,
+        }
+        self.media = NS(
+            key="",
+            answer=AsyncMock(side_effect=AssertionError("No AI planning")),
+            image=AsyncMock(side_effect=AssertionError("No paid image generation")),
         )
-        self.media = NS(answer=AsyncMock(), key="offline", image=AsyncMock())
+        self.addCleanup(self.media.answer.assert_not_called)
+        self.addCleanup(self.media.image.assert_not_called)
         studio = NS(ns=ns, media=self.media)
         self.life = NS(
             studio=studio, ns=ns, social=Social(studio), consented=lambda *key: key in self.allowed
         )
+        self.render_card = self.life.social.card
+        self.life.social.card = self.card = AsyncMock(wraps=self.render_card)
         self.comic = Comic(self.life)
         self.bot = NS(
             send_message=AsyncMock(),
@@ -81,11 +92,11 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_approval_scopes_revocation_and_persistence(self):
         await self.offer()
-        for kwargs in (dict(uid=20), dict(topic=5), dict(cid=-20)):
+        for kwargs in ({"uid": 20}, {"topic": 5}, {"cid": -20}):
             await self.click("meme", **kwargs)
             await self.click("save", **kwargs)
         self.assertFalse(self.comic.panels[self.token].body)
-        self.media.answer.assert_not_called()
+        self.card.assert_not_called()
         msg = await self.click("save")
         self.assertIn("/xotira", msg.reply_text.await_args.args[0])
         self.assertFalse(self.db.execute("SELECT * FROM comic_album").fetchall())
@@ -104,9 +115,11 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
     async def test_static_sticker_history_and_cached_resend(self):
         await self.offer()
         self.allowed.add((-21, 4, 12))
-        await self.click("save")
-        # A sticker saved before the service was turned off is still replayable.
-        self.db.execute("UPDATE comic_album SET sticker='sample_sticker'")
+        await self.click("sticker")
+        opts = self.bot.send_sticker.await_args.kwargs
+        with Image.open(io.BytesIO(opts["sticker"].input_file_content)) as result:
+            self.assertEqual((result.size, result.format), ((512, 512), "WEBP"))
+        self.assertFalse(self.comic.quotes(-21, 4))
         await self.click("save")
         listing = message("/lugat")
         await self.comic.handle(listing, 12, "dictionary", "", self.ctx)
@@ -116,15 +129,14 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
         await self.click("show", topic=5)
         self.lock["lock_sticker"] = 1
         await self.click("show", uid=20)
-        self.bot.send_sticker.assert_not_called()
+        self.bot.send_sticker.assert_awaited_once()
         self.lock["lock_sticker"] = 0
         await self.click("show", uid=20)
         self.assertEqual(self.bot.send_sticker.await_args.kwargs["sticker"], "sample_sticker")
-        self.media.image.assert_not_called()
-        self.media.answer.assert_not_called()
+        self.card.assert_awaited_once_with("sticker", self.src.text, self.src.message_id)
         self.comic.forget(-21, 4, 12)
         await self.click("show")
-        self.bot.send_sticker.assert_awaited_once()
+        self.assertEqual(self.bot.send_sticker.await_count, 2)
 
     async def test_protected_sensitive_and_foreign_requests_never_open(self):
         for src in (
@@ -141,33 +153,93 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.comic.panels)
         self.bot.send_message.assert_not_called()
 
-    async def test_only_quote_controls_and_no_rendering_from_old_buttons(self):
+    async def test_cooldown_and_locks_apply_to_all_image_actions(self):
         await self.offer()
-        controls = self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
-        actions = [btn.callback_data.split(":")[1] for row in controls for btn in row]
-        self.assertEqual(actions, ["save", "drop"])
+        self.db.execute("""UPDATE groups SET locks='{"photo":true,"sticker":true}'""")
         for action in ("meme", "comic", "sticker"):
             await self.click(action)
-        self.assertFalse(self.comic.panels[self.token].body)
-        self.media.answer.assert_not_called()
-        self.media.image.assert_not_called()
-        self.bot.send_sticker.assert_not_called()
+        self.card.assert_not_called()
+        self.db.execute("UPDATE groups SET locks='{}'")
+        self.active = False
+        await self.click("comic")
+        self.card.assert_not_called()
+        self.active = True
+        await self.click("comic")
+        await self.click("meme")
+        self.card.assert_awaited_once_with("comic", self.src.text, self.src.message_id)
+        self.bot.send_photo.assert_awaited_once()
+        opts = self.bot.send_photo.await_args.kwargs
+        self.assertTrue(opts["_skip_i18n"])
+        self.assertIn("Uch kadr", opts["caption"])
+        self.assertEqual(opts["message_thread_id"], 4)
+        with Image.open(io.BytesIO(opts["photo"])) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.width, image.height)
+        self.assertIn("uch daqiqa", self.bot.send_message.await_args.kwargs["text"])
+        self.now += 181
+        await self.click("meme")
+        self.assertEqual(self.bot.send_photo.await_count, 2)
+        self.card.assert_awaited_with("meme", self.src.text, self.src.message_id)
+        self.assertNotEqual(opts["photo"], self.bot.send_photo.await_args.kwargs["photo"])
+
+    async def test_suggestions_require_consent_and_all_settings(self):
+        msg = message()
+        await self.comic.suggest(msg, 12, self.ctx)
+        self.allowed.add((-21, 4, 12))
+        self.settings["natural_on"] = 0
+        await self.comic.suggest(msg, 12, self.ctx)
+        self.bot.send_message.assert_not_called()
+        self.settings["natural_on"] = 1
+        await self.comic.suggest(msg, 12, self.ctx)
+        self.assertTrue(self.bot.send_message.await_args.kwargs["disable_notification"])
+        self.card.assert_not_called()
+
+    async def test_card_failure_and_malformed_sticker_do_not_retry_paid_generation(self):
+        await self.offer()
+        self.card.side_effect = [OSError("offline"), b"not a PNG"]
+        await self.click("meme")
+        self.assertIn("tayyor bo‘lmadi", self.bot.send_message.await_args.kwargs["text"])
+        self.now += 181
+        await self.click("sticker")
+        self.assertEqual(self.card.await_count, 2)
         self.bot.send_photo.assert_not_called()
+        self.bot.send_sticker.assert_not_called()
+        self.assertFalse(self.life.social.running)
+        self.assertFalse(self.comic.rendering)
 
     async def test_expiration_and_purge(self):
         await self.offer()
         self.allowed.add((-21, 4, 12))
         await self.click("save")
         self.now += 601
-        expired = await self.click("save")
-        self.assertIn("muddati tugadi", expired.reply_text.await_args.args[0])
-        self.media.answer.assert_not_called()
+        await self.click("comic")
+        self.card.assert_not_called()
         self.comic.purge()
         self.assertFalse(self.comic.panels)
         self.assertTrue(self.comic.entries(-21, 4))
         self.now += LIFETIME
         self.comic.purge()
         self.assertFalse(self.db.execute("SELECT * FROM comic_album").fetchall())
+
+    async def test_revocation_during_render_prevents_delivery(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return await self.render_card(*args, **kwargs)
+
+        self.card.side_effect = pause
+        await self.offer()
+        task = asyncio.create_task(self.click("sticker"))
+        await asyncio.wait_for(started.wait(), 1)
+        self.comic.reset(-21)
+        release.set()
+        await task
+        self.card.assert_awaited_once()
+        self.bot.send_sticker.assert_not_called()
+        self.assertFalse(self.comic.rendering)
+        self.assertFalse(self.life.social.running)
 
     async def test_real_telegram_reply_panel_and_dictionary_offline(self):
         from telegram import Bot, CallbackQuery, Message
@@ -203,7 +275,7 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
             panel = transport.calls[-1][1]
             self.assertEqual(panel["reply_parameters"]["message_id"], 21)
             self.assertEqual(panel["message_thread_id"], 4)
-            data = panel["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            data = panel["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
             self.allowed.add((-21, 4, 12))
             q = CallbackQuery.de_json(
                 {
@@ -229,14 +301,22 @@ class ComicTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.comic.panels)
         self.bot.send_message.assert_not_called()
 
-    async def test_direct_legacy_commands_disabled_before_planning(self):
-        for kind in ("comic", "sticker"):
-            cmd = message()
-            await self.comic.handle(cmd, 12, kind, "Bir bob", self.ctx)
-            cmd.reply_text.assert_awaited_once_with(IMAGE_OFF)
-        self.assertFalse(self.comic.panels)
-        self.media.answer.assert_not_called()
-        self.media.image.assert_not_called()
+    async def test_direct_prompt_works_without_saving_and_after_expiry_of_controls(self):
+        async def stall(*args, **kwargs):
+            self.now += 60
+            self.comic.purge()
+            return await self.render_card(*args, **kwargs)
+
+        await self.offer()
+        self.now += 595
+        self.card.side_effect = stall
+        await self.click("sticker")
+        self.bot.send_sticker.assert_awaited_once()
+        self.now += 181
+        await self.comic.handle(message("/komiks Bir bob"), 12, "comic", "Bir bob", self.ctx)
+        self.bot.send_photo.assert_awaited_once()
+        self.assertFalse(self.comic.quotes(-21, 4))
+        self.assertFalse(self.comic.rendering)
 
 
 class ComicDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -256,8 +336,8 @@ class ComicDispatchTests(unittest.IsolatedAsyncioTestCase):
         await self.post("/xotira on", topic=9)
         msg = await self.post("/hazil", topic=9, quoted="Bir daqiqada qaytaman")
         offer = self.calls("sendMessage")[-1]
-        self.assertIn("Guruh hazillari", offer["text"])
-        action = offer["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertIn("ustaxonasi", offer["text"])
+        action = offer["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
         callback = {
             "id": "302",
             "from": msg.from_user.to_dict(),

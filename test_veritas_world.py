@@ -13,9 +13,9 @@ from telegram import Message
 from telegram.error import BadRequest, TimedOut
 
 import test_veritas_social as base
-from studio_media import IMAGE_OFF
+from veritas_heraldry import render
 from veritas_social import TZ, Social
-from veritas_world import World
+from veritas_world import REALMS, ROLES, World
 
 
 class WorldTests(unittest.IsolatedAsyncioTestCase):
@@ -253,7 +253,7 @@ class WorldTests(unittest.IsolatedAsyncioTestCase):
             await self.ask("tv")
         self.assertEqual(self.ctx.bot.send_message.await_count, 3)
 
-    async def test_world_legends_keep_quotes_and_paid_art_is_off(self):
+    async def test_world_art_respects_locks_consent_and_clear(self):
         self.opted.add((-12, 9, 2))
         self.quotes[-12, 9] = ["Choy ham sovidi"]
         self.quotes[-12, 10] = ["Ertaga"]
@@ -263,16 +263,50 @@ class WorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Choy ham sovidi", self.text)
         self.assertIn("Ism2", self.text)
         self.assertNotIn("Ertaga", self.text)
-        self.assertNotRegex(self.text, "/gerb|/bayroq|/portret")
-        await self.ask("analysis")
-        self.assertNotIn("/avatar", self.text)
-        self.media.key = "offline"
+        await self.ask("crest", arg="Draw something else")
+        self.assertIn("matnsiz", self.text)
+        self.locked = True
+        await self.ask("flag")
+        self.assertIn("cheklangan", self.text)
+        self.locked = False
+        await self.ask("avatar", uid=3)
+        self.media.image.assert_not_called()
         for kind in ("flag", "crest", "portrait", "avatar"):
             await self.ask(kind)
-            self.assertEqual(self.text, IMAGE_OFF)
-        self.media.answer.assert_not_called()
+            self.time += timedelta(minutes=2)
+        self.assertEqual(self.ctx.bot.send_photo.await_count, 4)
         self.media.image.assert_not_called()
-        self.ctx.bot.send_photo.assert_not_called()
+        self.media.answer.assert_not_called()
+        for call in self.ctx.bot.send_photo.await_args_list:
+            self.assertNotIn("Ism2", call.kwargs["caption"])
+            self.assertNotIn("Choy", call.kwargs["caption"])
+            with Image.open(BytesIO(call.kwargs["photo"])) as photo:
+                photo.verify()
+        self.assertIn("Savollar sardori", call.kwargs["caption"])
+        with patch("veritas_world.render", side_effect=OSError("Unavailable")):
+            await self.ask("crest")
+        self.assertIn("tayyor bo‘lmadi", self.text)
+        self.time += timedelta(minutes=2)
+
+        async def reset(*args):
+            self.world.reset(-12)
+            return b"art"
+
+        with patch("veritas_world.asyncio.to_thread", side_effect=reset) as thread:
+            await self.ask("avatar")
+        thread.assert_awaited_once_with(render, "avatar", "star", "questions")
+        self.assertEqual(self.ctx.bot.send_photo.await_count, 4)
+        self.assertFalse(self.social.running)
+
+    def test_templates_for_each_realm_and_personality(self):
+        for kind in ("flag", "crest", "portrait", "avatar"):
+            pictures = {render(kind, key) for _, _, key, _ in REALMS}
+            self.assertEqual(len(pictures), 6)
+            for raw in pictures:
+                with Image.open(BytesIO(raw)) as image:
+                    self.assertEqual(image.size, (900, 600 if kind == "flag" else 900))
+                    image.verify()
+        self.assertEqual(len({render("avatar", "sail", key) for key, *_ in ROLES}), 4)
 
     async def test_no_automatic_tv_for_one_speaker_or_after_manual(self):
         self.activity(users=(2,))
@@ -319,13 +353,18 @@ class WorldDispatch(unittest.IsolatedAsyncioTestCase):
         self.api.answer.assert_not_called()
         self.api.image.assert_not_called()
 
-    async def test_paid_art_unavailable_even_with_consent(self):
+    async def test_local_art_dispatch_with_consent_and_shared_cooldown(self):
         await self.post("/xotira on", topic=12)
         await self.discussion(n=6, topic=12)
-        for command in ("/avatar", "/gerb", "/bayroq", "/portret", "Veritas, guruhimiz gerbini chiz"):
-            await self.post(command, topic=12)
-            self.assertEqual(self.calls("sendMessage")[-1]["text"], IMAGE_OFF)
-        self.api.answer.assert_not_called()
+        await self.post("/avatar", topic=12)
+        await self.post("/gerb", topic=12)
         self.api.image.assert_not_called()
-        self.assertFalse(self.calls("sendPhoto"))
+        self.assertIn("Shaxsiy avatar", self.calls("sendPhoto")[-1]["caption"])
+        self.assertEqual(self.calls("sendPhoto")[-1]["message_thread_id"], 12)
+        self.time += 61
+        await self.post("Veritas, guruhimiz gerbini chiz", topic=12)
+        self.assertIn("Gerb", self.calls("sendPhoto")[-1]["caption"])
+        self.assertEqual(len(self.calls("sendPhoto")), 2)
+        self.api.image.assert_not_called()
+        self.api.answer.assert_not_called()
         self.assertFalse(self.errors)

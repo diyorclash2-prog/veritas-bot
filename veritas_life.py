@@ -14,8 +14,9 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, MessageHa
 
 from ai_spending import BudgetError
 from astra_support import AIUnavailable
-from studio_media import IMAGE_OFF, UserHint
-from veritas_social import TOPICS, TZ, clean_line, topic_of, unsafe
+from studio_media import UserHint
+from veritas_davra import COMMANDS as DAVRA, HELP as DAVRA_HELP, Davra
+from veritas_social import SMILE, TOPICS, TZ, clean_line, topic_of, unsafe
 
 LOG = logging.getLogger(__name__)
 WORLD = dict(
@@ -43,14 +44,18 @@ COMMANDS = dict(
     **WORLD,
     **COMIC,
     **FRIENDS,
+    **DAVRA,
 )
 KINDS = frozenset(COMMANDS.values())
 PAGES = {
     "home": """🐇 Veritas · Bizning davra
 
-Kulgili gapni tanlab, unga javoban /hazil yozing. Yoki «Veritas, meni tahlil qil» deb ko‘ring.
+Avval /tanlov bilan ikki yo‘ldan birini tanlang. Uch kishi ovoz bergach, natija ochiladi.
+📖 /hikoya — keyingi burilishni do‘stingiz tanlaydi.
+🎭 /hazil — kulgili gapga javob yozib, uni komiksga aylantiring.
 
 Shaxsiy xotira ixtiyoriy. Buyruqlarni guruhda ishlating. Quyidan bo‘lim tanlang.""",
+    "davra": DAVRA_HELP,
     "memory": """🧠 Xotira va va’dalar
 
 /xotira on bilan shu guruh va mavzuda rozilik berasiz. Keyingi suhbatlardagi qiziqishlar, so‘zlar, ismingiz va faoliyatingiz tahlil hamda haftalik unvonlarda ko‘rinishi mumkin. AI o‘zingiz saqlagan maqsadlarni suhbatda hisobga oladi. Sport, kitob va til o‘rganish rejangiz haqida bir haftadan keyin so‘rashim mumkin.
@@ -63,8 +68,10 @@ Shaxsiy xotira ixtiyoriy. Buyruqlarni guruhda ishlating. Quyidan bo‘lim tanlan
 Qaydlar 30 kun saqlanadi. Eslatma guruhga Toshkent vaqti bilan keladi. Shaxsiy sirlarni yozmang.""",
     "comic": """🎭 Davramiz hazillari
 
-Biror kulgili gapga javoban /hazil yozing. Faqat muallif «Tarixga yoz» tugmasi bilan o‘z gapini lug‘atga qo‘sha oladi. Buning uchun /xotira on kerak. Oxirgi 30 ta ibora 90 kungacha saqlanadi.
-/lugat — saqlangan iboralar""",
+Biror kulgili gapga javoban /hazil yozing. Mem, stiker yoki komiksni faqat gap muallifi tanlaydi. «Tarixga yoz» uchun /xotira on kerak. Oxirgi 30 ta ibora 90 kungacha saqlanadi.
+/komiks Bir bob o‘qiyman deb tong ottirdim
+/memstiker Hali choyim sovimadi
+/lugat — saqlangan iboralar va stikerlar""",
     "tv": """📺 Veritas TV
 
 /tv — bugungi raqamlar va kulgili lavha
@@ -73,7 +80,7 @@ Biror kulgili gapga javoban /hazil yozing. Faqat muallif «Tarixga yoz» tugmasi
 Admin /tv 20:00 bilan vaqtni belgilaydi, /tv off bilan avtomatik efirni to‘xtatadi. Toshkent vaqti. Suhbat kam bo‘lsa, bot jim turadi.""",
     "analysis": """🔎 Meni qanday taniysan?
 
-/xotira on dan keyin bir muddat guruhda suhbatlashing. /tahlil orqali suhbat uslubingiz va ko‘p ishlatgan so‘zlaringizni ko‘ring.
+/xotira on dan keyin bir muddat guruhda suhbatlashing. /tahlil orqali o‘z portretingizni ko‘ring. /avatar suhbatdagi rolingizga mos ramz beradi.
 
 Bu ko‘ngilochar tavsif. Natija guruhga chiqadi.""",
     "debate": """⚖️ Aql jangi
@@ -91,6 +98,7 @@ Xatlar guruhga chiqmaydi. Vaqt Toshkent bo‘yicha. /maktub — tugmalarni qayta
 
 /dunyo — davramiz va haftalik unvonlar
 /afsona — guruh hikoyasi
+/gerb · /bayroq · /portret — guruhga mos rasmlar
 /lugat — davramizning o‘z iboralari""",
     "mood": """🐇 Veritasning kayfiyati
 
@@ -100,7 +108,8 @@ Xatlar guruhga chiqmaydi. Vaqt Toshkent bo‘yicha. /maktub — tugmalarni qayta
 Admin /tashabbus off bilan mustaqil suhbatni, *aisuhbat off bilan barcha avtomatik ijtimoiy chiqishlarni to‘xtatadi. /ijtimoiy orqali sozlamalarni ko‘ring.""",
 }
 SECTIONS = (
-    (("🧠 Xotira", "memory"), ("🎭 Guruh hazillari", "comic")),
+    (("🎲 Bugungi tanlov va hikoyalar", "davra"),),
+    (("🧠 Xotira", "memory"), ("🎭 Mem va stiker", "comic")),
     (("📺 Veritas TV", "tv"), ("🔎 Meni tahlil qil", "analysis")),
     (("⚖️ Aql jangi", "debate"), ("💌 Maktub", "kindness")),
     (("🌍 Guruh dunyosi", "world"), ("🐇 Kayfiyat", "mood")),
@@ -171,6 +180,8 @@ def natural(text):
         ),
         (r"(?:bugungi )?(?:tv|yangiliklar)(?:ni)?(?: (?:ber|och|korsat|ayt|boshla))?", "tv"),
         (r"(?:guruh(?:imiz)? (?:dunyosi|tarixi)|dunyomiz)", "world"),
+        (r"(?:hikoya|sarguzasht)(?:ni)?(?: boshla| boshlaylik)?", "story"),
+        (r"(?:bugungi )?tanlov(?:ni)?(?: och| boshla)?", "choice"),
         (r"(?:kayfiyating(?: qanday)?|kayfiyat qalay)", "mood"),
         (r"(?:nimalar qila olasan|imkoniyatlaring|menyu|guruh menyusi)", "life"),
         (r"(?:shu (?:gapni|xabarni) )?(?:lugatga qosh|tarixga yoz|hazil qil)", "gag"),
@@ -205,6 +216,9 @@ def panel(page="home", group=True):
             kb.append([Button("‹ Asosiy menyu", callback_data="root:choose")])
     else:
         kb = [[Button("‹ Barcha bo‘limlar", callback_data="vl:page:home")]]
+        if group and page == "davra":
+            kb.insert(0, [Button("🌓 Bugungi tanlov", callback_data="vl:run:choice"),
+                          Button("📖 Hikoya", callback_data="vl:run:story")])
         if group and page in ("world", "analysis", "tv", "mood"):
             kb.insert(0, [Button("Ochish", callback_data="vl:run:" + page)])
         if group and page == "analysis":
@@ -255,6 +269,7 @@ class Life:
         self.comic = Comic(self)
         self.friends = Friends(self)
         self.world = World(self)
+        self.davra = Davra(self)
 
     def quotes(self, cid, topic):
         return self.comic.quotes(cid, topic)
@@ -281,14 +296,14 @@ class Life:
             self.studio.topics[key] = type(records)(
                 (r for r in records if r[1] != uid), maxlen=records.maxlen
             )
-        for part in (self.comic, self.world, self.friends):
+        for part in (self.comic, self.world, self.friends, self.davra):
             part.forget(cid, topic, uid)
 
     def reset(self, cid):
         with self.ns["db"]() as db:
             for table in ("life_member", "life_note", "life_plan"):
                 db.execute(f"DELETE FROM {table} WHERE cid=?", (cid,))
-        for part in (self.comic, self.world, self.friends):
+        for part in (self.comic, self.world, self.friends, self.davra):
             part.reset(cid)
 
     def notes(self, cid, topic, uid):
@@ -478,12 +493,44 @@ class Life:
         """Runs after moderation and the existing social scheduler."""
         if uid <= 0 or msg.sender_chat or not clean_line(msg) or msg.date.timestamp() < self.now() - 180:
             return
-        settings = self.ns["v11_setting"](msg.chat.id)
+        cid, topic = msg.chat.id, topic_of(msg)
+        settings = self.ns["v11_setting"](cid)
         if not settings["memory_on"]:
             return
         self.world.observe(msg, uid)
         if settings["natural_on"]:
             self.plans(msg, uid, ctx)
+        if (
+            not settings["natural_on"]
+            or getattr(ctx, "social_scheduled", False)
+            or not SMILE.search(msg.text)
+            or not self.consented(cid, topic, uid)
+            or not self.enabled(cid)
+            or cid in self.social.running
+        ):
+            return
+        day, minute, _ = self.social.clock()
+        room = self.social.room(cid)
+        if (
+            not room["meme"]
+            or day == room["meme_day"]
+            or not 540 <= minute < 1320
+            or room["quiet"] > self.now()
+            or room["last_auto"] > self.now() - 1800
+            or room["last_request"] > self.now() - 300
+            or not 10 <= len(msg.text) <= 180
+        ):
+            return
+        rows = self.social.lines(cid, topic, "join")
+        if len(rows) < 4 or len({r["uid"] for r in rows}) < 2:
+            return
+        self.sql("INSERT OR IGNORE INTO life_room(cid) VALUES(?)", (cid,))
+        if self.sql(
+            "UPDATE life_room SET suggested=? WHERE cid=? AND suggested<>? AND enabled=1", (day, cid, day)
+        ).rowcount:
+            self.sql("UPDATE social_room SET last_auto=? WHERE cid=?", (self.now(), cid))
+            ctx.social_scheduled = True
+            ctx.application.create_task(self.guarded(self.comic.suggest(msg, uid, ctx)))
 
     async def openers(self, ctx):
         day, minute, start = self.social.clock()
@@ -546,6 +593,7 @@ class Life:
         self.sql("DELETE FROM life_note WHERE stamp<?", (now - 30 * 86400,))
         self.sql("DELETE FROM life_plan WHERE stamp<?", (now - 14 * 86400,))
         self.comic.purge()
+        self.davra.purge()
         for r in self.all(
             """SELECT * FROM life_note WHERE sent=0 AND due BETWEEN ? AND ?
                               ORDER BY due LIMIT 20""",
@@ -607,8 +655,6 @@ class Life:
     async def handle(self, msg, uid, kind, arg, ctx):
         cid = msg.chat.id
         group = msg.chat.type in ("group", "supergroup")
-        if kind in ("comic", "sticker", "avatar", "portrait", "crest", "flag"):
-            return await msg.reply_text(IMAGE_OFF)
         if kind == "life" or not group:
             body, markup = panel(group=group)
             return await msg.reply_text(body, reply_markup=markup)
@@ -636,9 +682,11 @@ class Life:
         if (
             not cancel
             and (msg.has_protected_content or getattr(msg.chat, "has_protected_content", False))
-            and kind in ("remember", "promise", "gag", "argument", "debate")
+            and kind in ("remember", "promise", "gag", "sticker", "comic", "argument", "debate")
         ):
             return await msg.reply_text("Himoyalangan xabarni bu yerda ishlatmayman.")
+        if kind in DAVRA.values():
+            return await self.davra.handle(msg, uid, kind, arg, ctx)
         if kind in ("memory", "remember", "promise"):
             return await self.memory(msg, uid, kind, arg)
         if kind == "mood":
@@ -647,6 +695,9 @@ class Life:
         component = (
             self.world if kind in WORLD.values() else self.comic if kind in COMIC.values() else self.friends
         )
+        if kind in ("comic", "sticker", "avatar", "portrait", "crest", "flag"):
+            ctx.application.create_task(self.guarded(component.handle(msg, uid, kind, arg, ctx), msg))
+            return
         await component.handle(msg, uid, kind, arg, ctx)
 
     async def action(self, q, ctx):
@@ -660,6 +711,10 @@ class Life:
         ):
             return
         data = q.data
+        if data.startswith("vd:"):
+            if msg.chat.type in ("group", "supergroup") and self.ns["ai_group_active"](msg.chat.id):
+                return await self.davra.callback(q, ctx)
+            return
         if data.startswith("vf:"):
             return await self.friends.callback(q, ctx)
         if data.startswith("vc:"):
@@ -669,6 +724,11 @@ class Life:
         if data.startswith("vl:page:") and data[8:] in PAGES:
             body, kb = panel(data[8:], group)
             try:
+                if data == "vl:page:davra":
+                    return await ctx.bot.edit_message_text(
+                        chat_id=msg.chat.id, message_id=msg.message_id, text=body,
+                        reply_markup=kb, _skip_i18n=True,
+                    )
                 return await q.edit_message_text(body, reply_markup=kb)
             except TelegramError:
                 return
@@ -676,7 +736,7 @@ class Life:
             return
         if data == "vl:consent":
             return await self.handle(msg, uid, "memory", "on", ctx)
-        if data.startswith("vl:run:") and data[7:] in ("analysis", "world", "tv", "mood"):
+        if data.startswith("vl:run:") and data[7:] in ("analysis", "world", "tv", "mood", *DAVRA.values()):
             if self.ns["ai_rate_ok"](("life", msg.chat.id), uid, 3):
                 return await self.handle(msg, uid, data[7:], "", ctx)
             return
@@ -697,17 +757,11 @@ class Life:
 
     async def callback(self, update, ctx):
         q = update.callback_query
-        # Retired buttons on older messages get a local alert even after restarts.
-        retired = re.match(r"vc:(?:meme|comic|sticker):", q.data or "")
         try:
-            if retired:
-                await q.answer(IMAGE_OFF, show_alert=True)
-            else:
-                await q.answer()
+            await q.answer()
         except TelegramError:
             pass
-        if not retired:
-            await self.guarded(self.action(q, ctx))
+        await self.guarded(self.action(q, ctx))
         raise ApplicationHandlerStop
 
     async def private(self, update, ctx):
@@ -729,7 +783,7 @@ class Life:
             ),
             group=-45,
         )
-        app.add_handler(CallbackQueryHandler(self.callback, pattern=r"^v[lfc]:"), group=-45)
+        app.add_handler(CallbackQueryHandler(self.callback, pattern=r"^v[lfcd]:"), group=-45)
         if app.job_queue:
             app.job_queue.run_repeating(self.tick, 60, first=18, name="veritas-life")
-        LOG.info("VERITAS LIFE ready features=8 scheduled=%s", bool(app.job_queue))
+        LOG.info("VERITAS LIFE ready features=10 scheduled=%s", bool(app.job_queue))

@@ -17,7 +17,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from bot_runtime import OrderedUpdates, FastTranslations, PrivateAnswers, TelegramRequest
 from astra_support import CHAT_ASTRA
-from studio_media import AUDIO_OFF, IMAGE_OFF
+from studio_media import IMAGE_OFF, disabled_request
+from veritas_print import poster as poster_generate_sync, rebus as render_rebus
 from veritas_studio import BANTER, register_studio, channel_sender
 
 try:
@@ -156,7 +157,7 @@ def init_db (  ) :
       target_lang TEXT NOT NULL, status TEXT DEFAULT 'running', started_at INTEGER NOT NULL,
       completed_at INTEGER DEFAULT 0 ) ;
     CREATE INDEX IF NOT EXISTS idx_ai_book_translation_user_done ON ai_book_translations ( user_id,completed_at ) ;
-    -- V8: AI rasmli rebus. Kanalga post qilinadi, javob bog‘langan guruhda tekshiriladi.
+    -- V8: Harfli rebus. Kanalga post qilinadi, javob bog‘langan guruhda tekshiriladi.
     CREATE TABLE IF NOT EXISTS rebus_channels(
       owner_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, channel_title TEXT DEFAULT '',
       answer_group_id INTEGER NOT NULL, answer_group_title TEXT DEFAULT '', updated_at INTEGER NOT NULL ) ;
@@ -639,7 +640,7 @@ def veritas_global_keyboard (  ) :
     return ReplyKeyboardMarkup(
         [[KeyboardButton ( "🛡 Veritas" ) , KeyboardButton ( "🎓 O‘quv • Talaba" ) ],
          [KeyboardButton ( "🌍 Til o‘rganish" )],
-         [KeyboardButton ( "❓ Savol-javob" )],
+         [KeyboardButton ( "❓ Savol-javob" ), KeyboardButton ( "🧩 Rebus" )],
          [KeyboardButton ( "📣 Avtopost" ), KeyboardButton ( "❓ V10 Yordam" )]],
         resize_keyboard=True,
         is_persistent=True
@@ -1001,10 +1002,7 @@ def i18n_cached(text, lang):
         return None
 
 async def i18n_text ( text,lang ) :
-    if not text or lang=="uz":return text
-    # Disabled media requests must not invoke a paid translation either.
-    if text in (IMAGE_OFF, AUDIO_OFF):
-        return text
+    if not text or lang=="uz" or text == IMAGE_OFF:return text
     return await _fast_translations.text(text,lang,i18n_cached,_i18n_translate_sync)
 
 async def i18n_markup ( markup,lang,bot ) :
@@ -1168,6 +1166,7 @@ def ai_news_super_markup (  ) :
 def ai_news_preview_markup ( nid ) :
     return InlineKeyboardMarkup ( [
         [InlineKeyboardButton ( "🔄 AI qayta bezasin",callback_data=f"news:redo:{nid}" ) ,InlineKeyboardButton ( "✏️ Qayta yozish",callback_data=f"news:edit:{nid}" ) ],
+        [InlineKeyboardButton ( "🖼 POSTER YARATISH",callback_data=f"poster:styles:{nid}" ) ],
         [InlineKeyboardButton ( "📢 BARCHA GURUHLARGA YUBORISH",callback_data=f"broadcast_all:{nid}" ) ],
         [InlineKeyboardButton ( "❌ Bekor qilish",callback_data=f"news:cancel:{nid}" ) ]
     ])
@@ -1176,11 +1175,13 @@ def ai_news_ready_markup ( nid ) :
     # Poster confirmed: send button is immediately available; no language selection step.
     return InlineKeyboardMarkup ( [
         [InlineKeyboardButton ( "📢 BARCHA GURUHLARGA YUBORISH",callback_data=f"broadcast_all:{nid}" ) ],
+        [InlineKeyboardButton ( "🔄 Posterni qayta yaratish",callback_data=f"poster:styles:{nid}" ) ],
         [InlineKeyboardButton ( "✏️ Matnni qayta yozish",callback_data=f"news:edit:{nid}" ) ],
         [InlineKeyboardButton ( "❌ Bekor qilish",callback_data=f"news:cancel:{nid}" ) ],
     ])
 def ai_news_group_preview_markup ( nid ) :
     return InlineKeyboardMarkup ( [
+        [InlineKeyboardButton ( "🖼 POSTER YARATISH",callback_data=f"poster:styles:{nid}" ) ],
         [InlineKeyboardButton ( "📢 SHU GURUHGA YUBORISH",callback_data=f"news:sendgroup:{nid}" ) ],
         [InlineKeyboardButton ( "❌ Bekor qilish",callback_data=f"news:cancel:{nid}" ) ],
     ])
@@ -1188,6 +1189,7 @@ def ai_news_group_preview_markup ( nid ) :
 def ai_news_group_ready_markup ( nid ) :
     return InlineKeyboardMarkup ( [
         [InlineKeyboardButton ( "📢 SHU GURUHGA YUBORISH",callback_data=f"news:sendgroup:{nid}" ) ],
+        [InlineKeyboardButton ( "🔄 Posterni qayta yaratish",callback_data=f"poster:styles:{nid}" ) ],
         [InlineKeyboardButton ( "❌ Bekor qilish",callback_data=f"news:cancel:{nid}" ) ],
     ])
 
@@ -1259,7 +1261,18 @@ async def _news_edit ( q,text,reply_markup=None ) :
         return await bot.send_message(
             chat_id=chat_id,text=text,reply_markup=reply_markup,_skip_i18n=True)
 
-# Existing draft attachments can still be reviewed and sent.
+# =========================================================
+# V9.1 — AI POSTER STUDIO (faqat Super Egalar)
+# =========================================================
+POSTER_STYLES = {
+    "gold": "🖤 Qora va oltin",
+    "books": "📚 Kitob sahifasi",
+    "islam": "🕌 Zumrad naqsh",
+    "school": "🎓 Ta’lim",
+    "auto": "✨ Mavzuga mos",
+}
+POSTER_LOCK = asyncio.Semaphore ( 2)
+
 def poster_init_db (  ) :
     with db ( ) as c:
         c.execute ( """CREATE TABLE IF NOT EXISTS ai_news_posters(
@@ -1268,6 +1281,20 @@ def poster_init_db (  ) :
             file_id TEXT NOT NULL,
             created_at INTEGER NOT NULL
         )""")
+
+def poster_style_markup ( nid ) :
+    return InlineKeyboardMarkup ( [
+        [InlineKeyboardButton ( name, callback_data=f"poster:make:{nid}:{key}" ) ]
+        for key, name in POSTER_STYLES.items ( )
+    ] + [[InlineKeyboardButton ( "⬅️ Yangilikka qaytish",callback_data=f"news:preview:{nid}:uz" ) ]])
+
+def poster_confirm_markup ( nid,style ) :
+    return InlineKeyboardMarkup ( [
+        [InlineKeyboardButton ( "✅ POSTERNI TASDIQLASH",callback_data=f"poster:accept:{nid}" ) ],
+        [InlineKeyboardButton ( "🔄 Qayta yaratish",callback_data=f"poster:make:{nid}:{style}" ) ,
+         InlineKeyboardButton ( "🎨 Boshqa uslub",callback_data=f"poster:styles:{nid}" ) ],
+        [InlineKeyboardButton ( "❌ Rad etish",callback_data=f"poster:reject:{nid}" ) ],
+    ])
 
 async def poster_callback ( update,ctx ) :
     q=update.callback_query; d=q.data or ""; uid=q.from_user.id
@@ -1281,9 +1308,10 @@ async def poster_callback ( update,ctx ) :
     if action not in {"styles","make","accept","reject"} or not parts[2].isdigit (  ) :
         return await q.answer ( "Noto‘g‘ri tugma",show_alert=True)
     nid=int ( parts[2])
-    if action in {"styles", "make"}:
-        return await q.answer(IMAGE_OFF, show_alert=True)
-    if len(parts) != 3:
+    style=parts[3] if len ( parts ) ==4 else None
+    if action=="make" and style not in POSTER_STYLES:
+        return await q.answer ( "Poster uslubi topilmadi.",show_alert=True)
+    if action!="make" and style is not None:
         return await q.answer ( "Noto‘g‘ri tugma",show_alert=True)
     post=one ( "SELECT * FROM ai_news_posts WHERE id=?", ( nid, ) )
     if not post or post['status']!='draft':
@@ -1294,13 +1322,32 @@ async def poster_callback ( update,ctx ) :
             return await q.answer ( "Bu poster sizning guruhingizga tegishli emas.",show_alert=True)
     elif uid not in SUPER_OWNERS:
         return await q.answer ( "Faqat Super Ega uchun.",show_alert=True)
+    if action=='styles':
+        await q.answer ( )
+        return await ctx.bot.send_message ( q.message.chat_id,"🎨 Poster uchun uslubni tanlang:",reply_markup=poster_style_markup ( nid ) ,_skip_i18n=True)
+    if action=='make':
+        await q.answer ( "🎨 Poster yaratilmoqda...")
+        status=await ctx.bot.send_message ( q.message.chat_id,"🖼 E’lonni sahifalayapman…",_skip_i18n=True)
+        try:
+            async with POSTER_LOCK:
+                image_bytes=await asyncio.to_thread ( poster_generate_sync,post['uz_text'],style)
+            bio=io.BytesIO ( image_bytes ) ;bio.name="veritas_poster.png";bio.seek ( 0)
+            photo=await ctx.bot.send_photo ( q.message.chat_id,bio,caption=f"🖼 Yangilik #{nid} — poster namunasi\n🎨 {POSTER_STYLES[style]}\n\nTasdiqlashdan oldin rasmdagi yozuvlarni tekshiring.",reply_markup=poster_confirm_markup ( nid,style ) ,_skip_i18n=True)
+            file_id=photo.photo[-1].file_id
+            with db ( ) as c:
+                c.execute ( "INSERT OR REPLACE INTO ai_news_posters ( post_id,style,file_id,created_at) VALUES ( ?,?,?,? ) ", ( nid,style,file_id,now (  )  ) )
+            await status.delete ( )
+        except Exception as exc:
+            log.exception ( "poster generation failed")
+            await status.edit_text ( "⚠️ Poster yaratilmadi. Hech kimga yuborilmadi.\nSabab: "+str ( exc ) [:550])
+        return
     if action=='reject':
         await q.answer ( "Bekor qilindi")
         execute ( "DELETE FROM ai_news_posters WHERE post_id=?", ( nid, ) )
         return await ctx.bot.send_message ( q.message.chat_id,"❌ Poster rad etildi. Yangilik matni saqlandi.",reply_markup=ai_news_group_preview_markup ( nid) if target_chat_id else ai_news_preview_markup ( nid ) ,_skip_i18n=True)
     if action=='accept':
         candidate=one ( "SELECT * FROM ai_news_posters WHERE post_id=?", ( nid, ) )
-        if not candidate:return await q.answer ( "Saqlangan poster topilmadi.",show_alert=True)
+        if not candidate:return await q.answer ( "Poster topilmadi. Qayta yarating.",show_alert=True)
         execute ( "UPDATE ai_news_posts SET media_type='photo',media_file_id=? WHERE id=? AND status='draft'", ( candidate['file_id'],nid ) )
         await q.answer ( "Poster saqlandi!")
         if target_chat_id:
@@ -1368,6 +1415,7 @@ def main_menu_markup ( uid ) :
       [InlineKeyboardButton ( "🤖 Veritas AI",callback_data="ai_private" ) ],
       [InlineKeyboardButton ( "🌍 Til o‘rganish — VERITAS LINGUA",callback_data="lingua:home" ) ],
       [InlineKeyboardButton ( "❓ Savol-javob",callback_data="nav:qa" ) ],
+      [InlineKeyboardButton ( "🧩 Rebus",callback_data="rebus:start" ) ],
       [InlineKeyboardButton ( "📚 Vasatiya kutubxonasi",callback_data="library" ) ,InlineKeyboardButton ( "📜 Sahih Hadislar",callback_data="hadith" ) ],
       [InlineKeyboardButton ( "📨 Egaga xabar qoldirish",callback_data="owner:message" ) ],
       [InlineKeyboardButton ( "🌐 Til / Язык / Language",callback_data="lang:menu" ) ],
@@ -2047,8 +2095,141 @@ async def library_private_input ( update,ctx ) :
         await msg.reply_text ( "🤖 AI faqat Veritasga qo‘shilgan hadislar ichidan qidirmoqda...")
         return await send_ai_hadith_results ( msg,query)
     if st and str ( st.get ( "mode","" )  ) .startswith ( "rebus_" ) :
-        STATE.pop(uid, None)
-        return await update.effective_message.reply_text(IMAGE_OFF)
+        msg=update.effective_message
+        mode=st["mode"]
+        if not msg.text:
+            return await msg.reply_text ( "Matn ko‘rinishida yuboring.")
+        value=msg.text.strip ( )
+        if mode=="rebus_group_count":
+            if not value.isdigit (  ) :
+                return await msg.reply_text ( "❌ Son yozing. Masalan: 5 yoki 10")
+            count=int ( value)
+            if count<1 or count>20:
+                return await msg.reply_text ( "❌ 1 dan 20 tagacha rebus tanlang.")
+            st["count"]=count
+            st["answers"]=[]
+            st["mode"]="rebus_group_answers"
+            return await msg.reply_text(
+                f"✅ {count} ta rebus.\n\n1/{count}-rebusning JAVOBINI yozing.\nMasalan: OLMA"
+            )
+
+        if mode in ("rebus_group_answers", "rebus_topic") and (
+            len(value)>120 or not _norm_rebus_answer(value).strip(" '")
+        ):
+            return await msg.reply_text("Javob uchun 120 belgigacha so‘z yoki ibora yozing.")
+        if mode=="rebus_group_answers":
+            answers=st.setdefault ( "answers",[])
+            answers.append ( value)
+            count=int ( st["count"])
+            if len ( answers ) <count:
+                return await msg.reply_text(
+                    f"✅ Qabul qilindi.\n\n{len ( answers ) +1}/{count}-rebusning JAVOBINI yozing."
+                )
+
+            group_id=int ( st["group_id"])
+            target_chat_id=int ( st["target_chat_id"])
+            answers=list ( answers)
+            with db ( ) as c:
+                cur=c.execute(
+                    "INSERT INTO rebus_sessions ( creator_id,group_id,target_chat_id,total,current_no,status,created_at) "
+                    "VALUES ( ?,?,?,?,0,'active',? ) ",
+                    (uid,group_id,target_chat_id,count,now (  ) )
+                )
+                session_id=cur.lastrowid
+                for n,ans in enumerate ( answers,1 ) :
+                    c.execute(
+                        "INSERT INTO rebus_session_items ( session_id,item_no,answer,status) VALUES ( ?,?,?,'waiting' ) ",
+                        (session_id,n,ans)
+                    )
+            STATE.pop ( uid,None)
+            await msg.reply_text(
+                f"✅ {count} ta javob qabul qilindi.\n\n🎨 1/{count}-rebus tayyorlanmoqda. "
+                "Birinchisi topilgach, keyingisi avtomatik chiqadi."
+            )
+            task=asyncio.create_task ( _launch_session_item ( ctx,session_id,1 ) )
+            def _first_rebus_done ( t ) :
+                try: t.result ( )
+                except asyncio.CancelledError: pass
+                except Exception: log.exception ( "First rebus task failed")
+            task.add_done_callback ( _first_rebus_done)
+            return
+        if mode=="rebus_channel":
+            try:
+                raw=value.strip ( )
+                # t.me/kanal_nomi, https://t.me/kanal_nomi yoki @kanal_nomi qabul qilinadi.
+                m=re.fullmatch ( r" ( ?:https?:// ) ? ( ?:www\. ) ?t\.me/ ( [A-Za-z0-9_]{5,} )  ( ?:/ ) ? ( ?:\?.* ) ?",raw,re.I)
+                if m:
+                    target="@"+m.group ( 1)
+                elif re.fullmatch ( r"-?\d+",raw ) :
+                    target=int ( raw)
+                else:
+                    target=raw if raw.startswith ( "@") else "@"+raw.lstrip ( "@")
+                ch=await ctx.bot.get_chat ( target)
+                if ch.type!="channel":
+                    return await msg.reply_text ( "❌ Bu kanal emas. Kanal @username yoki -100... ID yuboring.")
+                me=await ctx.bot.get_chat_member ( ch.id,ctx.bot.id)
+                if me.status not in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER ) :
+                    return await msg.reply_text ( "❌ Veritas bu kanalda admin emas. Avval botni kanalga admin qiling.")
+                linked=getattr ( ch,"linked_chat_id",None)
+                st["channel_id"]=ch.id
+                st["channel_title"]=ch.title or str ( ch.id)
+                if linked:
+                    try:
+                        gr=await ctx.bot.get_chat ( linked)
+                        st["group_id"]=gr.id
+                        st["group_title"]=gr.title or str ( gr.id)
+                        st["mode"]="rebus_topic"
+                        return await msg.reply_text(
+                            f"✅ Kanal: {st['channel_title']}\n👥 Javob guruhi: {st['group_title']}\n\n"
+                            "Endi rebus javobi bo‘ladigan so‘z/ibora yoki mavzuni yozing.\n"
+                            "Masalan: KITOB yoki Islom tarixi"
+                        )
+                    except TelegramError:
+                        pass
+                st["mode"]="rebus_group"
+                return await msg.reply_text(
+                    "✅ Kanal qabul qilindi.\n\nBu kanalga bog‘langan muhokama guruhini topmadim.\n"
+                    "Javob tekshiriladigan guruhning @username yoki -100... ID sini yuboring."
+                )
+            except TelegramError:
+                return await msg.reply_text ( "❌ Kanal topilmadi. Kanal linkini tekshiring va Veritas botni kanalga admin qiling.")
+        if mode=="rebus_group":
+            try:
+                target=int ( value) if re.fullmatch ( r"-?\d+",value) else value
+                gr=await ctx.bot.get_chat ( target)
+                if gr.type not in ("group","supergroup" ) :
+                    return await msg.reply_text ( "❌ Bu guruh emas.")
+                member=await ctx.bot.get_chat_member ( gr.id,ctx.bot.id)
+                if member.status not in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER ) :
+                    return await msg.reply_text ( "❌ Veritas bu guruhda ishlamayapti.")
+                st["group_id"]=gr.id
+                st["group_title"]=gr.title or str ( gr.id)
+                st["mode"]="rebus_topic"
+                return await msg.reply_text(
+                    f"👥 Javob guruhi: {st['group_title']}\n\n"
+                    "Endi rebus javobi bo‘ladigan so‘z/ibora yoki mavzuni yozing."
+                )
+            except TelegramError:
+                return await msg.reply_text ( "❌ Guruh topilmadi. Veritas guruhda bo‘lishi kerak.")
+        if mode=="rebus_topic":
+            channel_id=st["channel_id"]; group_id=st["group_id"]
+            execute(
+                "INSERT INTO rebus_channels ( owner_id,channel_id,channel_title,answer_group_id,answer_group_title,updated_at) "
+                "VALUES ( ?,?,?,?,?,?) ON CONFLICT ( owner_id) DO UPDATE SET channel_id=excluded.channel_id,"
+                "channel_title=excluded.channel_title,answer_group_id=excluded.answer_group_id,"
+                "answer_group_title=excluded.answer_group_title,updated_at=excluded.updated_at",
+                (uid,channel_id,st.get ( "channel_title","" ) ,group_id,st.get ( "group_title","" ) ,now (  ) )
+            )
+            STATE.pop ( uid,None)
+            await msg.reply_text ( "🎨 Rebus tayyorlanyapti…\nBotdan foydalanishda davom etishingiz mumkin.")
+            task=asyncio.create_task ( _create_and_post_rebus ( ctx,uid,channel_id,group_id,value,msg.chat.id ) )
+            def _rebus_done ( t ) :
+                try: t.result ( )
+                except asyncio.CancelledError: pass
+                except Exception: log.exception ( "Rebus background task failed")
+            task.add_done_callback ( _rebus_done)
+            return
+        return
     if not st or not str ( st.get ( "mode","" )  ) .startswith ( "lib_" ) : return
     msg=update.effective_message
     mode=st["mode"]
@@ -2511,7 +2692,7 @@ async def cmd_help ( update,ctx ) :
 def help_home_markup (  ) :
     return InlineKeyboardMarkup ( [
         [InlineKeyboardButton ( "📌 Asosiy",callback_data="help:main" ) , InlineKeyboardButton ( "👤 Profil / Faollik",callback_data="help:profile" ) ],
-        [InlineKeyboardButton ( "🤖 Veritas AI",callback_data="help:ai" )],
+        [InlineKeyboardButton ( "🤖 Veritas AI",callback_data="help:ai" ) , InlineKeyboardButton ( "🧩 Rebus",callback_data="help:rebus" ) ],
         [InlineKeyboardButton ( "🦎 Stikerlar va reaksiyalar",callback_data="help:stickers" ) ],
         [InlineKeyboardButton ( "📚 Vasatiya",callback_data="help:library" ) , InlineKeyboardButton ( "📜 Hadislar",callback_data="help:hadith" ) ],
         [InlineKeyboardButton ( "🛡 Moderatsiya",callback_data="help:moderation" ) , InlineKeyboardButton ( "⏱ Vaqtli jazolar",callback_data="help:tempmod" ) ],
@@ -2531,11 +2712,11 @@ def help_menu_markup (  ) :
 
 def help_text ( section ) :
     data={
-      "main":"📌 ASOSIY BUYRUQLAR\n━━━━━━━━━━━━━━━━━━\n*help — barcha yordam bo‘limlarini ochadi.\n*id — sizning Telegram ID va joriy chat ID sini ko‘rsatadi.\n*men — shaxsiy/global profilingizni ko‘rsatadi.\n*qadr — Qadr TOP-10 ni ko‘rsatadi.\n💠 Qadr / ⚖️ E’tiroz — a’zoning ochiq profilidan baholash.\n*rules — guruh qoidalarini chiqaradi.\n*admins — guruh va Veritas adminlarini ko‘rsatadi.\n*vse — Veritas xabariga reply qilib yozilganda a’zoning Veritas qayd etgan oldingi xabarlarini tozalaydi.\n\n🏠 Shaxsiy chatdagi bosh menyudan AI, kutubxona, hadis, profil, Stars va Egaga xabar bo‘limlari ochiladi.",
+      "main":"📌 ASOSIY BUYRUQLAR\n━━━━━━━━━━━━━━━━━━\n*help — barcha yordam bo‘limlarini ochadi.\n*id — sizning Telegram ID va joriy chat ID sini ko‘rsatadi.\n*men — shaxsiy/global profilingizni ko‘rsatadi.\n*qadr — Qadr TOP-10 ni ko‘rsatadi.\n💠 Qadr / ⚖️ E’tiroz — a’zoning ochiq profilidan baholash.\n*rules — guruh qoidalarini chiqaradi.\n*admins — guruh va Veritas adminlarini ko‘rsatadi.\n*vse — Veritas xabariga reply qilib yozilganda a’zoning Veritas qayd etgan oldingi xabarlarini tozalaydi.\n\n🏠 Shaxsiy chatdagi bosh menyudan AI, kutubxona, hadis, profil, Stars, Rebus va Egaga xabar bo‘limlari ochiladi.",
       "profile":"👤 PROFIL VA FAOLLIK\n━━━━━━━━━━━━━━━━━━\n*men — rol, XP, level, xabarlar, ilm hissasi va kabinet ma’lumotlari.\n*ak — barcha Veritas guruhlari bo‘yicha Global TOP-10.\n*aktiv — global faollik TOP ro‘yxati.\n*top 10 — TOP paneli.\n*unvon <nom> — maxsus unvon o‘rnatadi.\n*unvonoff — maxsus unvonni olib tashlaydi.\n\n📈 Veritas guruhlardagi faollikni jamlab profilga qo‘shadi.",
       "ai":"🤖 VERITAS AI\n━━━━━━━━━━━━━━━━━━\nShaxsiy menyudagi «🤖 Veritas AI» — AI yordamchi.\n*ai — guruhdagi AI holati va tarifini ochadi.\n*ai.p — replydagi foydalanuvchiga AI Premium sovg‘a qiladi.\n\n🎁 Shaxsiy AI: birinchi 30 kun bepul, keyin 10 ⭐ / 30 kun.\n🎁 Guruh AI: birinchi 30 kun bepul, keyin 100 ⭐ / 30 kun.\n🖼 AI rasmni ko‘rib tahlil qila oladi.",
       "stickers":"🦎 GREENLEZARD — STIKER VA REAKSIYALAR\n━━━━━━━━━━━━━━━━━━\n/sticker_on — avtomatik stikerlarni yoqadi.\n/sticker_off — avtomatik stikerlarni o‘chiradi.\n/sticker_mode active — stikerlar faolroq yuboriladi.\n/sticker_mode normal — odatiy rejim.\n/sticker_mode calm — sokin rejim (kamroq stiker ) .\n/reaction_on — boshqa a’zolar xabarlariga reaksiyalarni yoqadi.\n/reaction_off — reaksiyalarni o‘chiradi.\n/sticker_status — stikerlar va reaksiyalar holatini ko‘rsatadi.\n/sticker_test 1 — to‘plamdagi birinchi stikerni sinaydi.\n\n📦 To‘plam: https://t.me/addstickers/GreenLezard\nℹ️ Guruhlarda sozlash buyruqlari adminlar uchun; shaxsiy chatda o‘zingiz boshqarasiz.\n🎭 AI suhbatga mos vaziyatlarda stiker yuboradi, guruh xabarlariga reaksiya bildirishi mumkin.",
-      "rebus": IMAGE_OFF,
+      "rebus":"🧩 REBUS\n━━━━━━━━━━━━━━━━━━\nGuruhda Veritas xabariga reply qilib *rebus yozing.\nBot private chatda rebuslar soni va javoblarini so‘raydi.\nKartalardagi harflardan so‘zni toping. To‘g‘ri javobdan so‘ng keyingi rebus ochiladi.\n🏆 Yakunda g‘oliblar natijasi chiqariladi.\n📍 Bog‘langan kanal bo‘lsa rebus kanalga, aks holda guruhga joylanadi.",
       "library":"📚 VASATIYA KUTUBXONASI\n━━━━━━━━━━━━━━━━━━\n🔎 Kitob qidirish, kategoriya, yangi kitoblar va sevimlilar.\n📄 PDF/audio kitoblar va kitob boshqaruvi.\n*ad.book — replydagi odamga kutubxona adminligi beradi.\n*unad.book — kutubxona adminligini oladi.\n*bookadmins — kutubxona adminlarini ko‘rsatadi.\n\n✏️ Kitob admini nom, muallif, til, kategoriya, tavsif, muqova, PDF va audioni boshqaradi.",
       "hadith":"📜 SAHIH HADISLAR\n━━━━━━━━━━━━━━━━━━\n*hadis — tasodifiy hadis chiqaradi.\n🤖 AI Hadis qidirish — faqat Veritasga qo‘shilgan hadislar orasidan mavzu bo‘yicha topadi.\n*hadis buxoriy 1 — aniq hadisni topadi.\n*add.hadis — private chatda yangi hadis qo‘shadi.\n*del.hadis buxoriy 1 — hadisni o‘chiradi.\n*ad.hadis — hadis adminligi beradi.\n*unad.hadis — huquqni oladi.\n*hadisadmins — hadis adminlari ro‘yxati.\n✏️ Mavjud hadisni tahrirlash ham mumkin.",
       "moderation":"🛡 MODERATSIYA\n━━━━━━━━━━━━━━━━━━\n*warn [sabab] — replydagi a’zoga ogohlantirish beradi.\n*unwarn — bitta warnni olib tashlaydi.\n*warns — warnlar sonini ko‘rsatadi.\n*clearwarns — barcha warnlarni tozalaydi.\n*mute — replydagi a’zoni yozishdan cheklaydi.\n*unmute — mute holatini ochadi.\n*kick — a’zoni guruhdan chiqaradi.\n*ban — a’zoni bloklaydi.\n*unban — ban holatini ochadi.\n*del — reply qilingan xabarni o‘chiradi.\n*purge — reply qilingan joydan buyruqqacha xabarlarni tozalaydi.\n*pin — replydagi xabarni pin qiladi.\n*unpin — joriy pinni olib tashlaydi.\n*modlog — so‘nggi moderatsiya amallarini ko‘rsatadi.\n\nℹ️ Jazolash buyruqlarini foydalanuvchi xabariga reply qilib ishlating.",
@@ -3086,18 +3267,117 @@ async def star_text_router ( update,ctx ) :
 
 def _norm_rebus_answer ( text ) :
     text= ( text or "" ) .lower (  ) .strip ( )
-    text=text.replace ( "ʻ","'" ) .replace ( "’","'" ) .replace ( "`","'")
+    text=re.sub("[ʻ’‘ʼ`]", "'", " ".join(text.split()))
     return re.sub ( r"[^a-z0-9а-яёқғҳў' ]+","",text,flags=re.I ) .strip ( )
+
+async def _remember_rebus_channel_from_group ( ctx,group_id ) :
+    """Discussion groupdan unga bog‘langan kanalni topib, DBga saqlaydi."""
+    try:
+        gr=await ctx.bot.get_chat ( group_id)
+        channel_id=getattr ( gr,"linked_chat_id",None)
+        if not channel_id:
+            return None
+        ch=await ctx.bot.get_chat ( channel_id)
+        me=await ctx.bot.get_chat_member ( channel_id,ctx.bot.id)
+        if me.status not in (ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER ) :
+            return None
+        execute(
+            "INSERT INTO rebus_group_channels ( group_id,channel_id,channel_title,updated_at) VALUES ( ?,?,?,?) "
+            "ON CONFLICT ( group_id) DO UPDATE SET channel_id=excluded.channel_id,"
+            "channel_title=excluded.channel_title,updated_at=excluded.updated_at",
+            (group_id,channel_id,ch.title or str ( channel_id ) ,now (  ) )
+        )
+        return channel_id
+    except Exception:
+        return None
 
 async def _start_group_rebus_flow ( update,ctx ) :
     msg=update.effective_message; u=update.effective_user; chat=update.effective_chat
     if not msg or not u or chat.type not in ("group","supergroup" ) :
         return False
+    if not msg.reply_to_message or not msg.reply_to_message.from_user or msg.reply_to_message.from_user.id!=ctx.bot.id:
+        return False
     if (msg.text or "" ) .strip (  ) .lower (  ) !="*rebus":
         return False
-    await msg.reply_text(IMAGE_OFF)
+    if not is_super ( u.id ) :
+        await msg.reply_text ( "⛔ Rebus yaratish hozircha Super Ega yoki Super Admin uchun.")
+        return True
+
+    # Kanal bog‘langan va Veritas u yerda admin bo‘lsa — kanalga.
+    # Aks holda — rebus bevosita shu guruhga joylanadi.
+    channel_id=await _remember_rebus_channel_from_group ( ctx,chat.id)
+    target_chat_id=int ( channel_id or chat.id)
+    STATE[u.id]={
+        "mode":"rebus_group_count",
+        "group_id":chat.id,
+        "group_title":chat.title or str ( chat.id ) ,
+        "target_chat_id":target_chat_id,
+        "answers":[]
+    }
+    try:
+        place="bog‘langan kanalga" if channel_id else "shu guruhning o‘ziga"
+        await ctx.bot.send_message(
+            u.id,
+            f"🧩 REBUS MUSOBAQASI\n\n👥 Guruh: {chat.title or chat.id}\n"
+            f"📍 Rebuslar: {place}\n\n"
+            "Nechta rebus o‘tkazilsin?\nMasalan: 5 yoki 10"
+        )
+        await msg.reply_text ( "📩 Shaxsiy chatga yubordim. Rebuslar sonini o‘sha yerda yozing.")
+    except TelegramError:
+        STATE.pop ( u.id,None)
+        await msg.reply_text ( "📩 Avval Veritasning shaxsiy chatiga kirib /start bosing, keyin *rebus ni qayta yuboring.")
     return True
 
+async def _create_and_post_rebus ( ctx,uid,target_chat_id,group_id,answer_text,progress_chat_id,session_id=0,item_no=0 ) :
+    try:
+        answer,hint,image_bytes = await asyncio.to_thread(render_rebus, answer_text)
+        with db ( ) as c:
+            cur=c.execute(
+                "INSERT INTO rebuses (creator_id,channel_id,answer_group_id,answer,answer_norm,hint,created_at) VALUES (?,?,?,?,?,?,? ) ",
+                (uid,target_chat_id,group_id,answer,_norm_rebus_answer ( answer ) ,hint,now (  ) )
+            )
+            rid=cur.lastrowid
+            if session_id and item_no:
+                c.execute(
+                    "UPDATE rebus_session_items SET rebus_id=?,status='active' WHERE session_id=? AND item_no=?",
+                    (rid,session_id,item_no)
+                )
+                c.execute ( "UPDATE rebus_sessions SET current_no=? WHERE id=?", ( item_no,session_id ) )
+        caption=(
+            f"🧩 VERITAS REBUS #{rid}"
+            + (f" — {item_no}" if session_id else "") +
+            "\n\nRasmga qarab yashiringan so‘z yoki iborani toping!\n"
+            "💬 Javobni guruhga yozing."
+        )
+        if hint:
+            caption+=f"\n\n💡 Ishora: {hint}"
+        sent=await ctx.bot.send_photo(
+            chat_id=target_chat_id, photo=io.BytesIO ( image_bytes ) , caption=caption
+        )
+        execute ( "UPDATE rebuses SET channel_message_id=? WHERE id=?", ( sent.message_id,rid ) )
+        if progress_chat_id:
+            where="kanalga" if target_chat_id!=group_id else "guruhga"
+            await ctx.bot.send_message(
+                progress_chat_id,
+                f"✅ {item_no if item_no else ''}-rebus {where} joylandi. Javob guruhda tekshiriladi."
+            )
+        return rid
+    except Exception:
+        log.exception ( "Rebus yaratish xatosi")
+        if session_id and item_no:
+            execute ( "UPDATE rebus_session_items SET status='error' WHERE session_id=? AND item_no=?", ( session_id,item_no ) )
+        if progress_chat_id:
+            await ctx.bot.send_message ( progress_chat_id,"⚠️ Rebus yaratishda xato bo‘ldi. Qayta urinib ko‘ring.")
+        return 0
+
+async def _launch_session_item ( ctx,session_id,item_no ) :
+    ses=one ( "SELECT * FROM rebus_sessions WHERE id=? AND status='active'", ( session_id, ) )
+    item=one ( "SELECT * FROM rebus_session_items WHERE session_id=? AND item_no=?", ( session_id,item_no ) )
+    if not ses or not item: return
+    await _create_and_post_rebus(
+        ctx,int ( ses["creator_id"] ) ,int ( ses["target_chat_id"] ) ,int ( ses["group_id"] ) ,
+        item["answer"],int ( ses["creator_id"] ) ,session_id,item_no
+    )
 
 async def _finish_rebus_session ( ctx,session_id,group_id ) :
     execute ( "UPDATE rebus_sessions SET status='done' WHERE id=?", ( session_id, ) )
@@ -3163,10 +3443,21 @@ async def _check_rebus_answer ( update,ctx ) :
             log.warning ( "Topilgan rebus xabarini o‘chirib bo‘lmadi: %s",r["id"])
 
     if item:
-        # Score an already posted puzzle, but never generate another round.
-        session_id = int(item["session_id"])
-        if one("SELECT 1 FROM rebus_sessions WHERE id=? AND status='active'", (session_id,)):
-            await _finish_rebus_session(ctx, session_id, chat.id)
+        session_id=int ( item["session_id"] ) ; current_no=int ( item["item_no"])
+        ses=one ( "SELECT * FROM rebus_sessions WHERE id=?", ( session_id, ) )
+        if ses and ses["status"]=="active":
+            total=int ( ses["total"])
+            if current_no < total:
+                next_no=current_no+1
+                await msg.reply_text ( f"⏳ {next_no}/{total}-rebus tayyorlanmoqda...")
+                task=asyncio.create_task ( _launch_session_item ( ctx,session_id,next_no ) )
+                def _next_rebus_done ( t ) :
+                    try: t.result ( )
+                    except asyncio.CancelledError: pass
+                    except Exception: log.exception ( "Next rebus task failed")
+                task.add_done_callback ( _next_rebus_done)
+            else:
+                await _finish_rebus_session ( ctx,session_id,chat.id)
     return True
 
 def media_type ( msg ) :
@@ -3191,7 +3482,7 @@ def _openai_response_sync ( prompt ) :
             "Shaxsiy AI Premium va guruh AI obunasi alohida. Veritasda Vasatiya kutubxonasi bor: PDF/audio kitoblar, qidiruv, kategoriya, tillar, sevimlilar va kitob tahriri. "
             "Veritasda Sahih Hadislar bo‘limi, hadis qidirish/random hadis va hadis adminlari mavjud. Guruh boshqaruvida warn, mute, kick, ban, blacklist, links, lock, antiflood, report, welcome/goodbye, filter, notes, rules, faollik va TOP funksiyalari bor. "
             "Kabinetda Stars krediti bor. Telegram Gift va Telegram Premium sovg‘a qilish funksiyalari Veritas AI Premiumdan boshqa xizmat. *help yordam markazini ochadi, *ai guruh AI holati/tariflarini ko‘rsatadi. "
-            "Rasm chizish va ovozli xizmatlar o‘chirilgan. Slayd, suhbat xulosasi va stiker tahlili uchun /studio, /slayd, /chat, /stiker bor. Mavjud bo‘lmagan Veritas funksiyasini uydirmang. Aniq bilmagan sozlama bo‘lsa *help yoki menyuni tekshirishni ayting. "
+            "Buyurtma bo‘yicha rasm chizilmaydi. /studio, /slayd, /chat, /stiker va ovozli savollar bor. Guruhda /mem, /komiks, /hikoya va /tanlov ishlaydi. Mavjud bo‘lmagan Veritas funksiyasini uydirmang. Aniq bilmagan sozlama bo‘lsa *help yoki menyuni tekshirishni ayting. "
             "Foydalanuvchi qaysi tilda yozsa, asosan o‘sha tilda javob bering. Javob Telegram uchun aniq va ortiqcha uzun bo‘lmasin. "
             "Diniy, tibbiy, huquqiy yoki moliyaviy mavzularda noaniqlik bo‘lsa buni ochiq ayting."
         ),
@@ -3260,6 +3551,8 @@ async def private_ai_media_reply ( update,ctx ) :
         return
     if STATE.get ( u.id ) :
         return
+    if notice := disabled_request(msg.caption):
+        return await msg.reply_text(notice)
     # Only image support in this first safe phase; PDF large-file downloader follows separately.
     photo = msg.photo[-1] if msg.photo else None
     image_doc = None
@@ -3815,7 +4108,22 @@ async def callback ( update,ctx ) :
         return await q.edit_message_text ( help_text ( d.split ( ":",1 )[1] ),reply_markup=help_menu_markup ( ) )
 
     if d=="rebus:start":
-        return await q.edit_message_text(IMAGE_OFF, reply_markup=back_markup("home"))
+        if not is_super ( u.id ) :
+            return await q.edit_message_text(
+                "⛔ Rebus yaratish hozircha Super Ega yoki Super Admin boshqaruvida.",
+                reply_markup=back_markup ( "home")
+            )
+        return await q.edit_message_text(
+            "🧩 REBUS\n\n"
+            "1️⃣ Veritas ishlayotgan muhokama guruhiga kiring.\n"
+            "2️⃣ Veritasning xabariga reply qilib: *rebus deb yozing.\n"
+            "3️⃣ Shaxsiy chatda nechta rebus kerakligini yozing: masalan 5 yoki 10.\n"
+            "4️⃣ Veritas javoblarni birma-bir so‘raydi.\n"
+            "5️⃣ 1-rebus chiqadi; topilgach o‘chadi va 2-rebus chiqadi.\n"
+            "6️⃣ Kanal bog‘langan bo‘lsa kanalga, bo‘lmasa guruhning o‘ziga joylanadi.\n"
+            "7️⃣ Oxirida umumiy natija chiqadi.",
+            reply_markup=back_markup ( "home")
+        )
 
     if d=="me":
         return await send_public_profile ( ctx,q.message.chat.id,u.id,u.id,q.message)
@@ -5203,7 +5511,21 @@ async def group_poster_command ( update,ctx,args ) :
     msg=update.effective_message; chat=update.effective_chat; u=update.effective_user
     if not msg or not chat or not u or chat.type not in ("group","supergroup" ) :
         return False
-    await msg.reply_text(IMAGE_OFF)
+    if not await can_manage ( ctx.bot,chat.id,u.id ) :
+        await msg.reply_text ( "❌ Poster tayyorlash faqat shu guruh adminlari uchun.")
+        return True
+    ensure_group ( chat ) ; ensure_user ( u)
+    source=" ".join ( args ) .strip ( )
+    if not source:
+        await msg.reply_text ( "🖼 Poster uchun matnni shu ko‘rinishda yozing:\n*poster E'lon matni")
+        return True
+    # Typeset the exact approved announcement, with no external AI rewrite.
+    wait=await msg.reply_text("🖼 E’lon matnini tayyorlayapman…")
+    data = {"uz": source}
+    with db ( ) as c:
+        nid=c.execute ( "INSERT INTO ai_news_posts ( creator_id,source_text,uz_text,ru_text,en_text,status,created_at,target_chat_id,scope) VALUES ( ?,?,?,?,?,'draft',?,?,? ) ",
+                      (u.id,source,data['uz'],'','',now (  ) ,chat.id,'group' )  ) .lastrowid
+    await wait.edit_text ( f"📢 POST #{nid} — PREVIEW\n\n{data['uz'][:3300]}",reply_markup=ai_news_group_preview_markup ( nid ) )
     return True
 
 _bayram_old_star_router=star_text_router
@@ -5262,7 +5584,7 @@ async def ai_news_unified_router ( update, ctx ) :
     if re.fullmatch ( r"news:sendgroup:\d+", data ) :
         return await ai_news_send_group_direct ( update, ctx)
 
-    # Handle archived poster buttons and existing attachments.
+    # Poster studio: style, generation, accept/reject.
     if data.startswith ( "poster:" ) :
         return await poster_callback ( update, ctx)
 
@@ -5794,8 +6116,8 @@ async def v11_commands ( update,ctx ) :
     if cmd=='*aiyordam':
         await msg.reply_text ( '🤖 VERITAS AI\n\n'
             '*aixotira on/off/clear — shu chat xotirasi\n*aisuhbat on/off — tabiiy suhbat\n'
-            '*kitobai ID savol — kitobdan javob\n/studio — slayd va stiker tahlili\n\n'
-            '/fm — kun efiri · /xarakter — shaxsiy uslub\n'
+            '*kitobai ID savol — kitobdan javob\n/studio — slayd, ovozli savol va surat tahlili\n\n'
+            '/tanlov · /hikoya · /fm — kun efiri · /mem — mem · /xarakter — shaxsiy uslub\n'
             '/ijtimoiy — avtomatik chiqishlar\nGuruh AI obunasi: *ai.' ) ;raise _V11HandlerStop
     if cmd=='*aixotira':
         if chat.type!='private' and not await can_manage ( ctx.bot,chat.id,user.id ) :
@@ -7123,6 +7445,8 @@ async def private_ai_reply(update, ctx):
         'news_consumed_message_id', 'bayram_consumed_message_id', 'v9_consumed_message_id',
         'owner_consumed_message_id', 'workflow_message_id')):
         return
+    if notice := disabled_request(msg.text):
+        return await msg.reply_text(notice)
     await _private_answers.submit(update, ctx, _interactive_private_answer)
 
 
@@ -7222,7 +7546,7 @@ def main (  ) :
     app.add_error_handler ( error_handler)
     if os.getenv('VERITAS_CHAT_CHECK') == '1' and app.job_queue:
         app.job_queue.run_once(check_chat_connection, when=5)
-    log.info("VERITAS media image_generation=off audio=off")
+    log.info("VERITAS media freeform=off themed=local voice_input=enabled voice_output=text")
     log.info ( "VERITAS v9.4 UNIFIED NEWS ROUTER starting")
     app.run_polling ( allowed_updates=Update.ALL_TYPES)
 

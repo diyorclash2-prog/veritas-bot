@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from telegram import ReplyParameters
 from telegram.error import BadRequest, Forbidden
 
-from studio_media import IMAGE_OFF
+from veritas_heraldry import render
 from veritas_social import SMILE, TOPICS, TZ, clean_line, topic_of, unsafe
 
 LOG = logging.getLogger(__name__)
@@ -28,12 +28,12 @@ WORDS = frozenset(
 )
 INTERESTS = {key: re.compile(r"\b(?:" + pattern + ")", re.I) for key, pattern in TOPICS.items()}
 REALMS = (
-    ("Zarqanot", "oltin lochin", "Yuksakdan qaraymiz, yonma-yon uchamiz."),
-    ("Zumradsoy", "zumrad chinor", "Har fikr bir yangi novda."),
-    ("Oyko‘l", "kumush yelkan", "Bir shamol, ming manzil."),
-    ("Chiroqqal’a", "yo‘lchi yulduz", "Bitta savol ming chiroq yoqadi."),
-    ("Sahrobon", "qanotli tulpor", "Orzudan yo‘l ochamiz."),
-    ("Moviybog‘", "moviy tovus", "Har ovozning o‘z rangi bor."),
+    ("Zarqanot", "oltin lochin", "falcon", "Yuksakdan qaraymiz, yonma-yon uchamiz."),
+    ("Zumradsoy", "zumrad chinor", "tree", "Har fikr bir yangi novda."),
+    ("Oyko‘l", "kumush yelkan", "sail", "Bir shamol, ming manzil."),
+    ("Chiroqqal’a", "yo‘lchi yulduz", "star", "Bitta savol ming chiroq yoqadi."),
+    ("Sahrobon", "qanotli tulpor", "steed", "Orzudan yo‘l ochamiz."),
+    ("Moviybog‘", "moviy tovus", "peacock", "Har ovozning o‘z rangi bor."),
 )
 QUIPS = {
     "kitob": "«Yana bir bob» degan gapdan keyin budilnik ham kitob o‘qishga o‘tibdi.",
@@ -58,6 +58,12 @@ COMMUNITIES = {
     "shaxmat": "Shaxmatchilar",
     "sayohat": "Sayyohlar",
     "musiqa": "Musiqasevarlar",
+}
+ART = {
+    "flag": "Bayroq",
+    "crest": "Gerb",
+    "portrait": "Guruh portreti",
+    "avatar": "Shaxsiy avatar",
 }
 ROLES = (
     (
@@ -148,7 +154,7 @@ def card(day, stats):
 
 class World:
     def __init__(self, life):
-        self.life, self.social, self.ns = life, life.social, life.ns
+        self.life, self.studio, self.social, self.ns = life, life.studio, life.social, life.ns
         self.one, self.all, self.sql = (self.ns[k] for k in ("one", "all_", "execute"))
         self.render_slots = asyncio.Semaphore(2)
         with self.ns["db"]() as db:
@@ -325,7 +331,7 @@ class World:
         day = self.today()
         start = day - timedelta(days=day.weekday())
         stats = self.totals(cid, topic, start)
-        name, symbol, motto = realm(cid, topic)
+        name, symbol, _, motto = realm(cid, topic)
         text = [
             f"🏰 {name} davlati",
             f"Ramzimiz — {symbol}. «{motto}»",
@@ -350,7 +356,7 @@ class World:
             ]
         elif quote:
             text += ["", f"📜 Guruhdan bir gap «{quote}»"]
-        text += ["", "/afsona · /tahlil"]
+        text += ["", "/gerb · /bayroq · /portret · /afsona · /tahlil"]
         return "\n".join(text)
 
     def analysis(self, cid, topic, uid, stats):
@@ -375,7 +381,7 @@ class World:
                     best = name, common
             if best:
                 lines.append(f"🤝 {best[0]} bilan umumiy mavzu — " + ", ".join(best[1]))
-        lines.append("\nBu hazilomuz kuzatuv.")
+        lines.append("\nBu hazilomuz kuzatuv. /avatar orqali ramziy suratingizni chizaman.")
         return "\n".join(lines)
 
     @staticmethod
@@ -421,8 +427,6 @@ class World:
         async def reply(text):
             return await ctx.bot.send_message(text=text, **opts)
 
-        if kind in ("avatar", "portrait", "crest", "flag"):
-            return await reply(IMAGE_OFF)
         if msg.chat.type not in ("group", "supergroup"):
             return await reply("Shu buyruqni guruhning o‘zida yuboring. Har bir mavzu alohida yuritiladi.")
         # A button belongs to the bot's menu message. Life passes the authenticated clicker's ID.
@@ -456,7 +460,8 @@ class World:
             return await self.broadcast(ctx.bot, cid, topic, opts)
         if kind in ("world", "legends"):
             return await reply(self.world(cid, topic, kind == "legends"))
-        if kind == "analysis":
+        stats = Counter()
+        if kind in ("analysis", "avatar"):
             if arg or (
                 not menu
                 and msg.reply_to_message
@@ -470,7 +475,61 @@ class World:
             stats = self.totals(cid, topic, self.today() - timedelta(days=6), uid)
             if stats["messages"] < 3:
                 return await reply("Bu mavzuda tahlil uchun rozilikdan so‘ng kamida 3 ta oddiy xabar kerak.")
-            return await reply(self.analysis(cid, topic, uid, stats))
+            if kind == "analysis":
+                return await reply(self.analysis(cid, topic, uid, stats))
+        if kind not in ART:
+            return
+        if arg:
+            return await reply(
+                "Bu bo‘limda faqat guruh ramzlari bor. Buyruqni matnsiz yuboring."
+            )
+        name, symbol, motif, motto = realm(cid, topic)
+        caption = f"🎨 {name} · {ART[kind]} · {symbol}"
+        role = "messages"
+        if kind == "avatar":
+            role, title, _, quip = role_for(stats)
+            caption += f" · {title}\n{quip}"
+        else:
+            caption += f"\n{motto}"
+        if not self.social.permitted(cid, "meme", False):
+            return await reply(caption + "\nGuruhda rasm yuborish cheklangan.")
+        room = self.room(cid)
+        now = self.social.now()
+        if cid in self.social.running or len(self.social.running) >= 2:
+            return await reply("Hozir boshqa ijodiy ishni tugatyapman. Biroz kuting.")
+        if not self.sql(
+            "UPDATE world_room SET art=? WHERE cid=? AND art<=?", (now, cid, now - 60)
+        ).rowcount:
+            return await reply("Guruh rasmlari orasida bir daqiqa tanaffus qiling.")
+
+        def current():
+            return (
+                room["revision"] == self.room(cid)["revision"]
+                and self.ns["v11_setting"](cid)["memory_on"]
+                and self.social.permitted(cid, "meme", False)
+                and (kind != "avatar" or self.life.consented(cid, topic, uid))
+            )
+
+        self.social.running.add(cid)
+        try:
+            try:
+                # The renderer accepts only built-in keys. No names, prompts or chat excerpts.
+                async with self.render_slots:
+                    photo = await asyncio.to_thread(render, kind, motif, role)
+            except Exception as exc:
+                LOG.warning("WORLD art unavailable reason=%s", type(exc).__name__)
+                if current():
+                    return await reply(
+                        caption
+                        + "\nTasvir tayyor bo‘lmadi. Birozdan so‘ng qayta urinib ko‘ring."
+                    )
+                return
+            if current():
+                await ctx.bot.send_photo(
+                    photo=photo, caption=caption, write_timeout=45, **opts
+                )
+        finally:
+            self.social.running.discard(cid)
 
     def bulletin(self, cid, topic, day, stats):
         peak = max(range(24), key=lambda h: stats[f"h{h}"])
@@ -520,7 +579,7 @@ class World:
         if not stats["messages"]:
             return
         picture = None
-        if self.social.permitted(cid, "chart", False):
+        if self.social.permitted(cid, "meme", False):
             try:
                 async with self.render_slots:
                     picture = await asyncio.to_thread(card, day, stats)
@@ -539,7 +598,7 @@ class World:
         if not current():
             return
         text = self.bulletin(cid, topic, day, stats)
-        if picture and self.social.permitted(cid, "chart", False):
+        if picture and self.social.permitted(cid, "meme", False):
             try:
                 await bot.send_photo(photo=picture, caption=text, write_timeout=25, **opts)
             except (BadRequest, Forbidden):

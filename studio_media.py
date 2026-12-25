@@ -1,36 +1,32 @@
-"""Text, slides and analysis of user-supplied visuals. No media generation."""
+"""Bounded media calls. No message or provider response bodies in logs."""
 import asyncio
 import base64
 import io
+import json
+import logging
 import re
+from datetime import date
 
+import httpx
 from PIL import Image, ImageOps
 
-from ai_spending import MeteredAPI, PRIVATE_SCOPE
-from astra_support import AIUnavailable, CHAT_ASTRA
+from ai_spending import MeteredAPI, PRIVATE_SCOPE, UNIT
+from astra_support import AIUnavailable, CHAT_ASTRA, api_error
 from studio_deck import plan_prompt, parse_plan, render_deck, slide_count
 
+LOG = logging.getLogger(__name__)
 MAX_PHOTO = 6_000_000
-IMAGE_OFF = 'Rasm chizish xizmati o‘chirilgan.'
-AUDIO_OFF = 'Ovozli xizmatlar o‘chirilgan. Iltimos, matn yozing.'
+
+
+IMAGE_OFF = 'Buyurtma bo‘yicha rasm chizmayman. /mem orqali Qitmir bilan hazil yarating.'
 
 MAKE = (r'(?:tay+or\w*|yarat\w*|yasa\w*|chiz\w*|tuz\w*|qil\w*|ql\w*|ber\w*|kerak|'
         r'yubor\w*|jonat\w*|ishla\w*|draw|make|create|generate|нарисуй|сделай|создай)')
 _PICTURE = re.compile(
-    r'\b(?:rasm(?!iy)\w*|surat\w*|kartina\w*|ill?ustratsiya\w*|logo\w*|poster\w*|'
+    r'\b(?:rasi?m(?!iy)\w*|surat\w*|kartina\w*|ill?ustratsiya\w*|logo\w*|poster\w*|'
     r'avatar\w*|portret\w*|image|picture|photo|рисунок|картин\w*|изображени\w*)\b')
-_ART = re.compile(
-    r'\b(?:sti[c]?ker\w*|komiks\w*|comic\w*|mem(?:e|ga|ni|lar)?|bayroq\w*|gerb\w*|'
-    r'эмблем\w*|стикер\w*|комикс\w*|мем)\b')
-_AUDIO = re.compile(
-    r'\b(?:ovozli|ovozda|ovoz bilan|ovozing\w*|ovozlashtir\w*|ovozga (?:aylantir|ogir)\w*|'
-    r'(?:audio|avdiyo|avdio|ovoz)\s*(?:qil\w*|javob|xabar|yubor\w*|jonat\w*|tay+or\w*|yas\w*|yarat\w*)|'
-    r'gapirib ber\w*|voice message|read aloud|out loud|text to speech|голосом|озвуч\w*|'
-    r'голосово[ем]|transcribe|(?:audio|avdiyo|avdio|ovoz)\w*\s+(?:matnga|transkript\w*))\b')
-
-
 def disabled_request(text):
-    """Recognize direct media requests locally, before any paid text planning."""
+    """Recognize free-form drawing requests locally, before any paid text planning."""
     t = re.sub("[‘’ʻʼ'`]", '', (text or '').casefold()).strip()
     if re.search(r'\b(?:chizma|yasama|tayyorlama|yaratma|yuborma|qilma|berma|kerak emas|'
                  r'shart emas|kerakmas|qanday qilib|qanday chizish|nima degani|qanday ishlay\w*|'
@@ -38,18 +34,16 @@ def disabled_request(text):
         return None
     # Reading words from a photo is still supported as a text response.
     picture = _PICTURE.search(t)
-    if _AUDIO.search(t) or (not picture and re.search(r'\boqib ber\w*\b', t)):
-        return AUDIO_OFF
-    if re.search(r'\b(?:chiz(?:ib|ibber\w*|ing|gin|vor\w*)?|нарисуй\w*|draw)\b', t):
+    if re.search(r'\b(?:чиз(?:иб|инг)?|chiz(?:ib|ibber\w*|ing|gin|vor\w*)?|нарисуй\w*|draw)\b', t):
+        if re.search(r'\b(?:how (?:to|do i)|qanday|orgat\w*|korsatma\w*|tushuntir\w*)\b', t):
+            return None
         return IMAGE_OFF
-    # A request for a sticker description or a saved sticker is not an art order.
-    if _ART.search(t) and re.search(
-            r'\b(?:yarat\w*|yasa\w*|tay+or\w*|qil\w*|ql\w*|aylantir\w*|make|create|generate|сделай|создай)\b', t
-    ) and not re.search(r'\b(?:tahlil|tarjima|izoh|tavsif|nima|haqida)\w*\b', t):
-        return IMAGE_OFF
+    if re.search(r'\b(?:rasi?m|surat)(?:dagi|dan|ga qarab|ga mos)\b', t) and not re.search(
+            r'\b(?:rasi?m|surat|kartina|portret|avatar|logo)(?:ni|ini)?\b', t):
+        return None
     if (picture and re.search(r'\b' + MAKE + r'\b', t)
             and not re.search(r'\b(?:nima|kim|tahlil|tushuntir|tasvirla|izohla|oqi|tani|tarjima|'
-                              r'tavsif|tekshir|haqida|describe|explain|analy[sz]e|translate|опиши)\w*\b', t)):
+                              r'matnga|tavsif|tekshir|haqida|describe|explain|analy[sz]e|translate|опиши)\w*\b', t)):
         return IMAGE_OFF
     return None
 
@@ -113,6 +107,35 @@ class Media:
         self.model = MeteredAPI(spending, PRIVATE_SCOPE, model=CHAT_ASTRA)
         self.model.upstream.key = key
 
+    async def post(self, endpoint, limit, **kwargs):
+        if endpoint != 'audio/transcriptions':
+            raise UserHint(IMAGE_OFF)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(175, connect=10)) as client:
+            async with client.stream('POST', 'https://api.openai.com/v1/' + endpoint,
+                                     headers={'Authorization':'Bearer ' + self.key}, **kwargs) as r:
+                data = bytearray()
+                async for chunk in r.aiter_bytes():
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise AIUnavailable('invalid_response')
+                if not r.is_success:
+                    raise api_error(httpx.Response(r.status_code, content=bytes(data)))
+                return bytes(data)
+
+    async def bounded(self, name, cents, call):
+        # Flat conservative allowance for non-text APIs with fixed sizes. Unknown
+        # outcomes retain the reservation. Never retry a charge automatically.
+        amount = cents * UNIT // 100
+        ident = self.spending.reserve(amount, 'studio:' + name)
+        try:
+            result = await call()
+        except AIUnavailable as exc:
+            if exc.status in (400, 401, 403, 404, 429):
+                self.spending.settle(ident, 0)
+            raise
+        self.spending.settle(ident, amount)
+        return result
+
     async def answer(self, rules, text, photo=None, tokens=1000):
         content = [{'type':'input_text', 'text':text}]
         if photo:
@@ -145,9 +168,22 @@ class Media:
         title = re.sub(r'[^\w -]+', '', slides[0]['title']).strip()[:65] or 'Veritas'
         return await asyncio.to_thread(render_deck, slides), title, count
 
-    # Fail closed for stale jobs and clients, even with a configured API key.
     async def image(self, prompt):
+        # A stale caller cannot generate a free-form image or reserve money.
         raise UserHint(IMAGE_OFF)
 
     async def transcribe(self, voice):
-        raise UserHint(AUDIO_OFF)
+        duration = voice.duration
+        seconds = duration.total_seconds() if hasattr(duration, 'total_seconds') else duration
+        if not seconds or seconds > 120:
+            raise UserHint('Ovozli xabarni 2 daqiqagacha qisqartiring.')
+        raw = await download(voice, 4_000_000)
+        async def recognize():
+            data = await self.post('audio/transcriptions', 100_000,
+                                   files={'file':('message.ogg',raw,'audio/ogg')},
+                                   data={'model':'gpt-transcribe'})
+            text = json.loads(data).get('text', '').strip()
+            if not text:
+                raise UserHint('Ovoz tushunarsiz. Biroz aniqroq gapirib yuboring.')
+            return text[:4000]
+        return await self.bounded('input_voice', 2, recognize)

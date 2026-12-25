@@ -1,24 +1,45 @@
-"""Author-approved group quotations and previously saved Telegram stickers."""
+"""Author-approved comic panels, Telegram stickers and per-topic group albums."""
 
+import asyncio
+import io
 import json
+import logging
 import re
 import secrets
 from dataclasses import dataclass
 
+from PIL import Image
 from telegram import InlineKeyboardButton as Button
 from telegram import InlineKeyboardMarkup as Markup
-from telegram import ReplyParameters
+from telegram import InputFile, ReplyParameters
+from telegram.error import TelegramError
 
-from studio_media import IMAGE_OFF
+from studio_media import UserHint
 from veritas_social import clean_line, topic_of, unsafe
 
+LOG = logging.getLogger(__name__)
 LIFETIME = 90 * 86400
 HELP = (
-    "😏 Kulgili gapga javoban /hazil yozing yoki o‘z gapingizni kiriting.\n"
-    "/hazil Bir bob o‘qiyman deb tong ottirdim\n"
-    "/lugat — shu suhbatning iboralari"
+    "😏 Kulgili gapga javoban /hazil yozing yoki o‘zingiz mavzu bering.\n"
+    "/komiks Bir bob o‘qiyman deb tong ottirdim\n"
+    "/memstiker Yo‘ldaman, faqat eshikni topolmayapman\n"
+    "/lugat — shu suhbatning iboralari va stikerlari"
 )
 SAFE_TOPIC = "Qisqa, shaxsiy ma’lumotsiz va yengil mavzu tanlang."
+ART = {"comic", "sticker"}
+
+
+def sticker_file(raw):
+    """Encode the generated square illustration as a static Telegram sticker."""
+    with Image.open(io.BytesIO(raw)) as img:
+        if img.width != img.height or img.width > 4096:
+            raise UserHint("Stiker uchun kvadrat rasm kerak.")
+        result = img.convert("RGBA").resize((512, 512), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    result.save(out, format="WEBP", quality=89)
+    if out.tell() > 512 * 1024:
+        raise UserHint("Tayyor stiker juda katta chiqdi. Soddaroq mavzu tanlang.")
+    return InputFile(out.getvalue(), filename="Veritas.webp")
 
 
 @dataclass
@@ -29,6 +50,7 @@ class Panel:
     mid: int
     expires: int
     body: str
+    sticker: str = ""
 
 
 def actions(token):
@@ -37,6 +59,7 @@ def actions(token):
 
     return Markup(
         [
+            [btn("😏 Mem", "meme"), btn("😂 Stiker", "sticker"), btn("🎬 Komiks", "comic")],
             [btn("📖 Tarixga yoz", "save"), btn("🗑 Unut", "drop")],
         ]
     )
@@ -44,9 +67,10 @@ def actions(token):
 
 class Comic:
     def __init__(self, life):
-        self.life, self.social, self.ns = life, life.social, life.ns
+        self.life, self.studio, self.social, self.ns = life, life.studio, life.social, life.ns
         self.one, self.all, self.sql = (self.ns[k] for k in ("one", "all_", "execute"))
         self.panels = {}
+        self.rendering = set()
         self.sql("""CREATE TABLE IF NOT EXISTS comic_album(
             token TEXT PRIMARY KEY, cid INTEGER, topic INTEGER, author INTEGER,
             body TEXT, sticker TEXT, stamp INTEGER, UNIQUE(cid,topic,author,body))""")
@@ -54,7 +78,7 @@ class Comic:
 
     def purge(self):
         now = self.social.now()
-        self.panels = {k: p for k, p in self.panels.items() if p.expires > now}
+        self.panels = {k: p for k, p in self.panels.items() if p.expires > now or k in self.rendering}
         self.sql("DELETE FROM comic_album WHERE stamp<=?", (now - LIFETIME,))
 
     def reset(self, cid):
@@ -143,9 +167,18 @@ class Comic:
             )
         )
 
+    async def suggest(self, msg, uid, ctx):
+        if (
+            self.original(msg)
+            and msg.from_user.id == uid
+            and self.life.consented(msg.chat.id, topic_of(msg), uid)
+            and self.social.permitted(msg.chat.id, "meme", True)
+        ):
+            body = clean_line(msg)
+            if self.suitable(msg.chat.id, body):
+                await self.open(msg, body, ctx.bot, auto=True)
+
     async def handle(self, msg, uid, kind, arg, ctx):
-        if kind in ("comic", "sticker", "meme"):
-            return await msg.reply_text(IMAGE_OFF)
         if not self.original(msg) or msg.from_user.id != uid or not self.ns["ai_group_active"](msg.chat.id):
             return
         if kind == "dictionary":
@@ -162,9 +195,10 @@ class Comic:
             body = clean_line(source)
         if not self.suitable(msg.chat.id, body):
             return await msg.reply_text(SAFE_TOPIC if body else HELP)
-        await self.open(source, body, ctx.bot, third_party=source.from_user.id != uid)
+        direct = kind if source.from_user.id == uid and kind in ART else None
+        await self.open(source, body, ctx.bot, direct=direct, third_party=source.from_user.id != uid)
 
-    async def open(self, source, body, bot, *, third_party=False):
+    async def open(self, source, body, bot, *, auto=False, direct=None, third_party=False):
         cid, topic, uid = source.chat.id, topic_of(source), source.from_user.id
         profile = self.social.profile(source, uid) if third_party else None
         if profile and not profile["enabled"]:
@@ -172,24 +206,28 @@ class Comic:
         if not self.ns["ai_rate_ok"](("comic_panel", cid), uid, 8):
             return
         if len(self.panels) >= 512:
-            self.panels.pop(next(iter(self.panels)))
+            self.panels.pop(next(key for key in self.panels if key not in self.rendering))
         token = secrets.token_urlsafe(10)
         # Another person's words stay on Telegram until they choose an action.
         panel = Panel(
             cid, topic, uid, source.message_id, self.social.now() + 600, "" if third_party else body
         )
         self.panels[token] = panel
+        if direct:
+            return await self.render(bot, panel, token, direct)
+        title = "😂 Bu gapdan zo‘r stiker chiqadi!" if auto else "🎨 Qitmirning ustaxonasi"
         await bot.send_message(
             chat_id=cid,
             message_thread_id=topic or None,
-            text="🎭 Guruh hazillari\nFaqat gap muallifi tanlaydi. Tugmalar 10 daqiqa ishlaydi. "
-            "«Tarixga yoz» iborani shu suhbat uchun 90 kungacha saqlaydi. /lugat",
+            disable_notification=auto,
+            text=title + "\nFaqat gap muallifi tanlaydi. Tugmalar 10 daqiqa ishlaydi. "
+            "«Tarixga yoz» ibora va stikerni shu suhbat uchun 90 kungacha saqlaydi. /lugat",
             reply_parameters=ReplyParameters(message_id=panel.mid),
             reply_markup=actions(token),
         )
 
     async def callback(self, q, ctx):
-        match = re.fullmatch(r"vc:(save|drop|show):([a-zA-Z0-9_-]{14})", q.data or "")
+        match = re.fullmatch(r"vc:(meme|sticker|comic|save|drop|show):([a-zA-Z0-9_-]{14})", q.data or "")
         msg = q.message
         if (
             not match
@@ -226,7 +264,7 @@ class Comic:
             if (
                 row
                 and row["sticker"]
-                and self.stickers_allowed(cid)
+                and self.allowed(cid, "sticker")
                 and self.ns["ai_rate_ok"]("album", cid, 5)
             ):
                 return await ctx.bot.send_sticker(
@@ -252,6 +290,8 @@ class Comic:
             p.body = clean_line(original)
         if not self.suitable(cid, p.body):
             return await msg.reply_text(SAFE_TOPIC)
+        if action != "save":
+            return await self.render(ctx.bot, p, token, action)
         if not self.ns["v11_setting"](cid)["memory_on"] or not self.life.consented(cid, topic, uid):
             return await msg.reply_text(
                 "Saqlash uchun guruh xotirasi yoqilgan bo‘lsin. "
@@ -263,8 +303,8 @@ class Comic:
             db.execute(
                 """INSERT INTO comic_album VALUES(?,?,?,?,?,?,?)
                        ON CONFLICT(cid,topic,author,body) DO UPDATE SET token=excluded.token,
-                       stamp=excluded.stamp""",
-                (token, cid, topic, uid, p.body, "", self.social.now()),
+                       stamp=excluded.stamp,sticker=COALESCE(NULLIF(excluded.sticker,''),comic_album.sticker)""",
+                (token, cid, topic, uid, p.body, p.sticker, self.social.now()),
             )
             db.execute(
                 """DELETE FROM comic_album WHERE rowid IN (SELECT rowid FROM comic_album
@@ -275,10 +315,85 @@ class Comic:
             "📖 Lug‘atga yozdim. /lugat orqali so‘nggi 30 ta iborani 90 kungacha ko‘rishingiz mumkin."
         )
 
-    def stickers_allowed(self, cid):
+    def allowed(self, cid, kind):
+        if kind != "sticker":
+            return self.social.permitted(cid, "meme", False)
         row = self.one("SELECT locks FROM groups WHERE chat_id=?", (cid,))
         return (
             self.ns["ai_group_active"](cid)
             and not self.ns["rose_row"](cid)["lock_sticker"]
             and not (row and json.loads(row["locks"] or "{}").get("sticker"))
         )
+
+    async def render(self, bot, p, token, kind):
+        cid = p.cid
+        opts = dict(
+            chat_id=cid,
+            message_thread_id=p.topic or None,
+            reply_parameters=ReplyParameters(message_id=p.mid, allow_sending_without_reply=True),
+        )
+        if not self.allowed(cid, kind):
+            return await bot.send_message(text="Guruhda bu media turi cheklangan.", **opts)
+        # Share the per-group cooldown with automatic and manual memes.
+        self.social.room(cid)
+        now = self.social.now()
+        if (
+            cid in self.social.running
+            or len(self.social.running) >= 2
+            or not self.sql(
+                """UPDATE social_room SET last_request=?,last_meme=?
+                             WHERE cid=? AND last_meme<=?""",
+                (now, now, cid, now - 180),
+            ).rowcount
+        ):
+            return await bot.send_message(
+                text="Mem, stiker yoki komiksni uch daqiqada bir marta yarataman.", **opts
+            )
+        self.social.running.add(cid)
+        self.rendering.add(token)
+
+        def current():
+            return self.panels.get(token) is p and self.allowed(cid, kind)
+
+        try:
+            if not current():
+                return
+            async with asyncio.timeout(90):
+                raw = await self.social.card(kind, p.body, p.mid)
+                if not current():
+                    return
+                if kind == "sticker":
+                    file = await asyncio.to_thread(sticker_file, raw)
+                    if not current():
+                        return
+                    markup = Markup(
+                        [
+                            [
+                                Button("📖 Tarixga yoz", callback_data=f"vc:save:{token}"),
+                                Button("🗑 Unut", callback_data=f"vc:drop:{token}"),
+                            ]
+                        ]
+                    )
+                    sent = await bot.send_sticker(
+                        sticker=file, emoji="😂", reply_markup=markup, write_timeout=45, **opts
+                    )
+                    if current() and sent.sticker:
+                        p.sticker = sent.sticker.file_id
+                        p.expires = self.social.now() + 600
+                        self.sql(
+                            "UPDATE comic_album SET sticker=? WHERE token=? AND cid=? AND topic=?",
+                            (p.sticker, token, cid, p.topic),
+                        )
+                else:
+                    caption = "🎬 Qitmir · Uch kadr" if kind == "comic" else "😏 Qitmir · Guruh memi"
+                    await bot.send_photo(photo=raw, caption=caption, write_timeout=45, _skip_i18n=True, **opts)
+        except Exception as exc:
+            LOG.warning("COMIC failed kind=%s error=%s", kind, getattr(exc, "code", type(exc).__name__))
+            if current():
+                text = "Rasm tayyor bo‘lmadi. Birozdan so‘ng urinib ko‘ring."
+                if isinstance(exc, UserHint):
+                    text = str(exc)
+                await bot.send_message(text=text, **opts)
+        finally:
+            self.social.running.discard(cid)
+            self.rendering.discard(token)

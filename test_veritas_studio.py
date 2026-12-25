@@ -1,6 +1,5 @@
 import asyncio
 import io
-import time
 import json
 import unittest
 from types import SimpleNamespace as NS
@@ -11,7 +10,7 @@ from pptx import Presentation
 from telegram import Update
 import test_bot_navigation_learning as existing
 from studio_deck import parse_plan, render_deck, slide_count
-from studio_media import AUDIO_OFF, IMAGE_OFF, for_vision, visual, Media, UserHint
+from studio_media import IMAGE_OFF, for_vision, visual, Media, UserHint
 from veritas_studio import select, natural, prompt_missing
 
 
@@ -19,16 +18,13 @@ class StudioTests(unittest.TestCase):
     def test_real_language(self):
         for prompt,kind in [('Bahor haqida slayt yasabber','deck'),('5ta slayd kerak','deck'),
                             ('Oq quyonni chizibber','image'),('Oy rasmini chiz','image'),
-                            ('Gul suratini yarat','image'),('Ovozli xabar yubor','voice'),
-                            ('Ovozda aytib ber','voice'),('Chatda nima bo‘ldi?','chat'),
+                            ('Gul suratini yarat','image'),('Ovozli xabar yubor','talk'),
+                            ('Ovozda aytib ber','talk'),('Chatda nima bo‘ldi?','chat'),
                             ('rasm chizma',None),('Bu rasmda kim?',None),
-                            ('Menga slayd kerak emas',None),('Rasmiy xat yozib ber',None),('Nima uchun oy yorug‘? Ovozli ayt','voice')]:
+                            ('Menga slayd kerak emas',None),('Rasmiy xat yozib ber',None),('Nima uchun oy yorug‘? Ovozli ayt','talk')]:
             self.assertEqual(natural(prompt),kind,prompt)
         self.assertTrue(prompt_missing('Menga 5ta slayd kerak'))
         self.assertFalse(prompt_missing('Yer haqida 3 ta slayd'))
-        self.assertEqual(natural('Rasm chizib ber'), 'image')
-        self.assertEqual(natural('Tasviriy san’at haqida 6 ta slayd yarat'), 'deck')
-        self.assertIsNone(natural('Rasmni tahlil qilib ber'))
 
     def test_group_addressing_and_admin(self):
         bot = NS(id=123, username='test_bot')
@@ -37,9 +33,7 @@ class StudioTests(unittest.TestCase):
         for text, expected in [('Rasm chiz',None),('Veritas, Oy haqida slayd tayyorla','deck'),
                                ('@test_bot salom','talk'),('/rasm@test_bot Oy','image'),
                                ('/ovoz@other_bot savol',None),('Veritas ban qil',None),
-                               ('Veritas yukla',None),('*aixotira off',None),
-                               ('/ovoz@test_bot nima gap?', 'voice'), ('/audio', 'voice'),
-                               ('Veritas ovozli xabar yubor', 'voice')]:
+                               ('Veritas yukla',None),('*aixotira off',None)]:
             msg.text=text
             self.assertEqual((select(msg,bot) or (None,))[0],expected,text)
         msg.reply_to_message=NS(from_user=bot,sticker=None,photo=None,voice=None,document=None)
@@ -80,14 +74,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(download.await_args.args[0],sticker.thumbnail)
             self.assertIn('kadr',label)
 
-    async def test_voice_always_rejected_before_download_or_reservation(self):
-        media = Media('fake', Mock())
-        with patch('studio_media.download', AsyncMock()) as download, patch('httpx.AsyncClient') as http:
-            for seconds in (2, 121):
-                with self.assertRaisesRegex(UserHint, AUDIO_OFF):
-                    await media.transcribe(NS(duration=seconds))
-            download.assert_not_awaited()
-            http.assert_not_called()
+    async def test_long_voice_is_rejected_before_download(self):
+        media=Media('fake',Mock())
+        with self.assertRaises(UserHint):
+            await media.transcribe(NS(duration=121))
         media.spending.reserve.assert_not_called()
 
 
@@ -108,82 +98,53 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.studio.busy)
         self.assertFalse(self.errors)
 
-    async def test_private_menu_and_legacy_callbacks(self):
+    async def test_private_menu_and_subscription(self):
         self.bot_module.AI_RATE_CACHE.clear()
-        self.studio.media.key = 'offline'
-        calls = await self.send('/studio')
-        self.assertEqual([e for e,d in calls], ['sendMessage'])
-        menu = calls[0][1]
-        self.assertNotIn('/rasm', menu['text'])
-        self.assertNotIn('studio:image', str(menu['reply_markup']))
-        self.assertNotIn('studio:voice', str(menu['reply_markup']))
-        self.assertIn('studio:vision', str(menu['reply_markup']))
-        self.assertIn('studio:deck', str(menu['reply_markup']))
-        for kind, notice in [('image', IMAGE_OFF), ('voice', AUDIO_OFF)]:
-            await self.send('/slayd')
-            self.assertIn('studio_wait', self.app.user_data[101])
-            calls = await self.send(callback='studio:'+kind)
-            self.assertEqual([e for e,d in calls], ['answerCallbackQuery'])
-            self.assertEqual(calls[0][1]['text'], notice)
-            self.assertTrue(calls[0][1]['show_alert'])
-            self.assertNotIn('studio_wait', self.app.user_data[101])
-        calls = await self.send('/slayd Quyosh', uid=202)
-        self.assertIn('obuna', calls[-1][1]['text'])
+        self.studio.media.key='offline'
+        calls=await self.send('/studio')
+        self.assertEqual([e for e,d in calls],['sendMessage'])
+        self.assertNotIn("studio:image", str(calls[0][1]["reply_markup"]))
+        self.assertIn("studio:voice", str(calls[0][1]["reply_markup"]))
+        self.studio.media.image = AsyncMock()
+        self.studio.media.answer = AsyncMock()
+        calls = await self.send(callback='studio:image')
+        self.assertEqual(calls[0][1]["text"], IMAGE_OFF)
+        self.assertNotIn('studio_wait', self.app.user_data[101])
+        for uid in (101,202):
+            for prompt in ("/rasm Quyosh", "/rasim Quyon", "Gul rasmini chizibber", "/chat Rasm yarat"):
+                calls = await self.send(prompt, uid=uid)
+                self.assertEqual(calls[-1][1]['text'], IMAGE_OFF, prompt)
+        self.studio.media.image.assert_not_called()
+        self.studio.media.answer.assert_not_called()
+        self.assertFalse(self.studio.busy)
+        self.assertFalse(any(e=='sendPhoto' for e,d in self.request.calls))
 
-    async def test_disabled_commands_and_pending_requests_do_not_start_jobs(self):
+    async def test_voice_cannot_reactivate_drawing(self):
         self.bot_module.AI_RATE_CACHE.clear()
         media = self.studio.media
         media.key = 'offline'
-        media.answer, media.image, media.transcribe, media.deck = [AsyncMock() for _ in range(4)]
-        for text, notice in [('/rasm Quyosh',IMAGE_OFF), ('*rasm Oy',IMAGE_OFF),
-                             ('Veritas, rasm chizibber',IMAGE_OFF), ('/ovoz Qandaysan?',AUDIO_OFF),
-                             ('/audio Salom',AUDIO_OFF), ('Ovozli xabar yubor', AUDIO_OFF),
-                             ('/avdio',AUDIO_OFF), ('/avdiyo',AUDIO_OFF), ('/ovozli',AUDIO_OFF),
-                             ('/poster Bahor',IMAGE_OFF), ('/rebus',IMAGE_OFF),
-                             ('/chat Rasm chizib ber',IMAGE_OFF), ('/stiker Ovozli javob ber',AUDIO_OFF)]:
-            self.app.user_data[101]['studio_wait'] = ('deck', time.monotonic()+300, '')
-            result = await self.send(text)
-            self.assertEqual([d['text'] for e,d in result if e=='sendMessage'], [notice], text)
-            self.assertNotIn('studio_wait', self.app.user_data[101])
-        self.app.user_data[101]['studio_wait'] = ('image', time.monotonic()+300, '')
-        self.assertEqual((await self.send('Samarqandda qish'))[-1][1]['text'], IMAGE_OFF)
-        self.assertEqual((await self.send('/rasm Quyosh', uid=202))[-1][1]['text'], IMAGE_OFF)
-        await self.settle()
-        for method in (media.answer, media.image, media.transcribe, media.deck):
-            method.assert_not_called()
-        self.assertFalse(any(e in ('getFile','sendVoice','sendAudio','sendPhoto') for e,d in self.request.calls))
+        media.image = AsyncMock()
+        media.transcribe = AsyncMock(return_value='Menga oy rasmini chizib ber')
+        media.answer = AsyncMock()
+        await self.incoming({'voice':{'file_id':'F','file_unique_id':'U','duration':3}})
+        media.transcribe.assert_awaited_once()
+        media.image.assert_not_called()
+        media.answer.assert_not_called()
+        self.assertTrue(any(d.get("text") == IMAGE_OFF for e,d in self.request.calls))
 
-    async def test_queued_media_jobs_release_busy_without_paid_fallback(self):
-        media = self.studio.media
-        media.answer, media.image, media.transcribe = AsyncMock(), AsyncMock(), AsyncMock()
-        msg = NS(chat=NS(id=101,is_forum=False), message_id=1)
-        user = NS(id=101)
-        for kind, notice in [('voice', AUDIO_OFF), ('listen', AUDIO_OFF), ('image', IMAGE_OFF), ('meme', IMAGE_OFF)]:
-            self.studio.busy.add(user.id)
-            await self.studio.job(msg, user, self.app.bot, kind, 'Xiva', '')
-            self.assertNotIn(user.id, self.studio.busy)
-            self.assertEqual(self.request.calls[-1][1]['text'], notice)
-            with self.assertRaisesRegex(UserHint, notice):
-                await self.studio.run(msg, user, kind, 'Xiva', '')
-        for method in (media.answer, media.image, media.transcribe):
-            method.assert_not_called()
-
-    async def test_private_voice_rejected_and_summary_preserved(self):
+    async def test_private_voice_and_summary(self):
         self.bot_module.AI_RATE_CACHE.clear()
         self.studio.media.key='offline'
         self.studio.media.answer=AsyncMock(return_value='Yaxshi')
-        self.studio.media.speech=AsyncMock()
+        self.studio.media.speech=AsyncMock(return_value=b'fake_voice')
         await self.send('/ovoz Qandaysan?')
         await self.settle()
-        self.studio.media.speech.assert_not_called()
-        self.studio.media.answer.assert_not_called()
         self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),0)
-        self.bot_module.v11_memory_add(101,101,'user','Bugun Xivaga boramiz')
+        self.bot_module.AI_RATE_CACHE.clear()
         await self.send('/chat')
         await self.settle()
-        self.assertIn('Xivaga',self.studio.media.answer.await_args.args[1])
-        self.assertNotIn('Qandaysan?',self.studio.media.answer.await_args.args[1])
-        self.assertNotIn('Xivaga',self.bot_module.v11_memory_context(202))
+        self.assertIn('Qandaysan?',self.studio.media.answer.await_args.args[1])
+        self.assertNotIn('Qandaysan?',self.bot_module.v11_memory_context(202))
         await self.send('*aixotira off')
         self.assertFalse(self.bot_module.v11_memory_context(101))
 
@@ -228,21 +189,18 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         await self.app.process_update(Update.de_json({'update_id':self.sequence,'message':m},self.app.bot))
         await self.settle()
 
-    async def test_audio_and_voice_are_never_downloaded_or_sent_to_ai(self):
+    async def test_voice_input_uses_text_answer(self):
         self.bot_module.AI_RATE_CACHE.clear()
-        media = self.studio.media
-        media.key = 'offline'
-        media.transcribe, media.answer, media.speech = AsyncMock(), AsyncMock(), AsyncMock()
-        voice = {'file_id':'F','file_unique_id':'U','duration':3}
-        reply = {'message_id':17,'date':1,'chat':{'id':101,'type':'private'},'voice':voice}
-        for msg in [{'voice':voice}, {'audio':voice},
-                    {'document':{'file_id':'F','file_unique_id':'U','mime_type':'audio/mpeg'}},
-                    {'text':'Matnga aylantir', 'reply_to_message':reply}]:
-            await self.incoming(msg)
-            self.assertEqual(self.request.calls[-1][1].get('text'), AUDIO_OFF)
-        for method in (media.transcribe, media.answer, media.speech):
-            method.assert_not_called()
-        self.assertFalse(any(e in ('getFile','sendVoice','sendAudio') for e,d in self.request.calls))
+        media=self.studio.media
+        media.key='offline'
+        media.transcribe=AsyncMock(return_value='Quyosh qanday yulduz?')
+        media.answer=AsyncMock(return_value='Quyosh sariq mitti yulduz.')
+        media.speech=AsyncMock(return_value=b'OggS')
+        await self.incoming({'voice':{'file_id':'F','file_unique_id':'U','duration':3}})
+        self.assertIn('Quyosh qanday yulduz?',media.answer.await_args.args[1])
+        media.speech.assert_not_awaited()
+        self.assertTrue(any(e=="sendMessage" and d.get("text")=="Quyosh sariq mitti yulduz." for e,d in self.request.calls))
+        self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),0)
 
     async def test_sticker_vision_in_dispatch(self):
         self.bot_module.AI_RATE_CACHE.clear()
@@ -265,15 +223,13 @@ class Dispatch(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.studio.history(first))
         self.assertFalse(self.studio.history(other))
 
-    async def test_image_always_rejected_before_reservation_or_network(self):
-        api = self.studio.media
-        with patch('httpx.AsyncClient') as http, patch.object(api.spending, 'reserve') as reserve:
-            for text in ('Oy', 'z'*2401):
-                with self.assertRaisesRegex(UserHint, IMAGE_OFF):
-                    await api.image(text)
-            http.assert_not_called()
-            reserve.assert_not_called()
-        self.assertEqual(api.spending.snapshot('studio:image')['task_usd'], 0)
+    async def test_image_reservation_and_rejection(self):
+        api=self.studio.media
+        api.post=AsyncMock(return_value=b'{"data":[{"b64_json":"SGVsbG8="}]}')
+        with self.assertRaisesRegex(UserHint, IMAGE_OFF):
+            await api.image('Oy')
+        self.assertEqual(api.spending.snapshot('studio:image')['task_usd'],0)
+        api.post.assert_not_awaited()
 
     async def test_deck_validation_before_delivery(self):
         api=self.studio.media
@@ -438,17 +394,17 @@ class ChannelChat(unittest.IsolatedAsyncioTestCase):
         self.studio.clear(-789)
         self.assertEqual(self.studio.history(forum(2)), '')
 
+    async def test_freeform_group_and_channel(self):
+        self.enable()
+        for who in (None,-123):
+            for phrase in ("Veritas, chizibber", "Veritas, rasm yarat", "/rasm@offline_bot Xiva", "*rasim Uy"):
+                self.assertEqual(await self.post(phrase, who), [IMAGE_OFF])
+        self.studio.media.answer.assert_not_awaited()
+
     async def test_voice_profile_and_tone(self):
         self.enable()
         self.studio.media.speech=AsyncMock(return_value=b'ogg')
-        self.assertEqual(await self.post('Veritas, ovozli javob ber, uxlayapsanmi?'), [AUDIO_OFF])
-        self.assertEqual(await self.post('Veritas, oy rasmini chiz'), [IMAGE_OFF])
-        for cmd in ('*poster Yoz', '*rebus', '/poster Yoz', '/rebus'):
-            self.assertEqual(await self.post(cmd, cid=None), [IMAGE_OFF])
-        self.assertEqual(await self.post('Oy rasmini chiz'), [])
-        self.assertEqual(await self.post('Ovozli javob ber'), [])
-        self.studio.media.answer.assert_not_called()
+        await self.post('Veritas, ovozli javob ber, uxlayapsanmi?')
         self.studio.media.speech.assert_not_awaited()
-        await self.post('Veritas, uxlayapsanmi?')
         self.assertIn('qitmir',self.studio.media.answer.await_args.args[0])
         self.assertEqual(sum(e=='sendVoice' for e,d in self.request.calls),0)
