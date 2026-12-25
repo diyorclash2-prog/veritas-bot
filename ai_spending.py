@@ -108,6 +108,44 @@ class Spending:
             db.execute("DELETE FROM ai_spending_meta WHERE key='blocked' AND value='1'")
             return True
 
+    def recover_reviewed_talk_503(self, failure_time):
+        """Match one logged Studio 503 to a pending talk call. Never release money."""
+        failure = datetime.fromisoformat(failure_time.replace('Z', '+00:00'))
+        if failure.utcoffset() is None or not 0 <= self.clock() - failure.timestamp() <= 7 * 86400:
+            raise ValueError('Expected a recent, verified UTC incident time')
+        stamp = int(failure.timestamp())
+        marker = f'reviewed_talk_503:{stamp}'
+        with self.database.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM ai_spending_meta WHERE key=?', (marker,)).fetchone():
+                return 'already_applied'
+            flag = db.execute("SELECT value FROM ai_spending_meta WHERE key='blocked'").fetchone()
+            if not flag or flag[0] != 'review':
+                return 'no_matching_hold'
+            # The previous version stored no HTTP status. Only an operator-verified
+            # talk failure can be matched. Reject ambiguous or superseded incidents.
+            pending = db.execute("""
+                SELECT id,scope,created,reserved,charged,period FROM ai_spending
+                WHERE state='reserved' AND created>=? LIMIT 2
+            """, (stamp - GENERATION_TIMEOUT,)).fetchall()
+            if len(pending) != 1:
+                return 'no_unique_reservation'
+            row = pending[0]
+            age = failure.timestamp() - row['created']
+            if (row['scope'] != PRIVATE_SCOPE or row['charged'] != 0
+                    or not 0 <= age < GENERATION_TIMEOUT + 1
+                    or row['period'] != period(row['created'])[0]):
+                return 'reservation_mismatch'
+            # Studio talk uses a 1,400-token output bound and 1,024-token input margin.
+            bound, remainder = divmod(row['reserved'] - 1400 * OUTPUT_RATE, INPUT_RATE)
+            if remainder or not 1024 <= bound <= MAX_INPUT:
+                return 'amount_mismatch'
+            if db.execute('SELECT 1 FROM ai_spending WHERE created>? LIMIT 1', (stamp,)).fetchone():
+                return 'superseded'
+            db.execute('INSERT INTO ai_spending_meta(key,value) VALUES(?,?)', (marker, row['id']))
+            db.execute("DELETE FROM ai_spending_meta WHERE key='blocked' AND value='review'")
+            return 'applied'
+
     def settle(self, ident, charge):
         with self.database.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -186,7 +224,12 @@ class MeteredAPI(OpenAITransport):
                 # Explicit pre-generation rejection: no inference ran. Funding
                 # or fixing the key should not require erasing an unknown bill.
                 self.spending.settle(ident,0)
-            elif not (self.scope == PRIVATE_SCOPE and exc.code == 'network'):
+            elif self.scope == PRIVATE_SCOPE and (
+                    exc.code == 'network' or (exc.code == 'api_error' and exc.status == 503)):
+                # Keep the entire reservation against this and future months.
+                # No retry, refund or permanent outage for other conversations.
+                pass
+            else:
                 self.spending.block()
             raise
         except asyncio.TimeoutError:

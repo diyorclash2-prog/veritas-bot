@@ -374,6 +374,8 @@ class Studio:
                 hint = str(exc)
             elif isinstance(exc, BudgetError):
                 hint = exc.user_message
+            elif isinstance(exc, AIUnavailable) and exc.code == 'api_error' and exc.status == 503:
+                hint = 'AI xizmati vaqtincha javob bermadi. So‘rovni takrorlamadim. Birozdan so‘ng qayta yozing.'
             elif isinstance(exc, AIUnavailable) and exc.code in ('quota','rate_limit','permission','model_not_found'):
                 hint = exc.user_message
             elif isinstance(exc, TimeoutError):
@@ -467,6 +469,14 @@ class Studio:
 
 def register_studio(app, ns):
     studio = Studio(ns)
+    incident = os.getenv('VERITAS_STUDIO_REVIEWED_503_AT', '').strip()
+    if incident:
+        book = studio.media.spending
+        try:
+            outcome = book.recover_reviewed_talk_503(incident)
+        except (ValueError, OverflowError, OSError):
+            outcome = 'invalid_timestamp'
+        LOG.info('VERITAS_BUDGET recovery=%s blocked=%s', outcome, book.snapshot()['blocked'])
     app.bot_data['studio'] = studio
     studio.life.register(app)
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE &
