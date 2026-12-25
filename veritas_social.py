@@ -7,7 +7,6 @@ from zoneinfo import ZoneInfo
 
 from telegram import ReplyParameters
 
-from ai_spending import BudgetError
 from studio_media import UserHint
 
 LOG = logging.getLogger(__name__)
@@ -151,6 +150,11 @@ class Social:
         self.revision[cid] = self.revision.get(cid,0)+1
         self.sql("DELETE FROM social_line WHERE cid=?",(cid,))
         if profiles:
+            self.studio.life.reset(cid)
+            self.sql("DELETE FROM v11_memory WHERE chat_id=?",(cid,))
+            for key in list(self.studio.topics):
+                if key[0]==cid:
+                    del self.studio.topics[key]
             self.sql("DELETE FROM social_profile WHERE cid=? AND enabled=1",(cid,))
 
     def profile(self, msg, uid):
@@ -208,6 +212,7 @@ class Social:
             self.save_profile(msg,uid,enabled=not disabled)
             self.sql("DELETE FROM social_line WHERE cid=? AND topic=? AND uid=?",(cid,topic,uid))
             self.revision[cid] = self.revision.get(cid,0)+1
+            self.studio.life.forget(cid,topic,uid)
             return "Profil tozalandi." + (" O‘rganish o‘chiq. /xarakter on" if disabled else "")
         if not self.ns["v11_setting"](cid)["memory_on"]:
             return "Shu chatda xotira o‘chiq. *aixotira on"
@@ -242,6 +247,8 @@ class Social:
             def state(value):
                 return "yoqilgan" if value else "o‘chiq"
             h,m = divmod(r["minute"],60)
+            tv = self.studio.life.world.room(cid)
+            th,tm = divmod(tv["minute"],60)
             can_read = bot.can_read_all_group_messages
             if not can_read:
                 try:
@@ -249,15 +256,17 @@ class Social:
                 except Exception:
                     can_read = False
             return (f"📻 Veritas FM — {h:02d}:{m:02d} (Toshkent), {state(r['fm'])}\n"
+                    f"📺 Veritas TV — {th:02d}:{tm:02d} (Toshkent), {state(tv['tv'])}\n"
+                    f"🐇 Tashabbus — {state(self.studio.life.enabled(cid))}\n"
                     f"😏 Avtomem — {state(r['meme'])}\n"
                     f"💬 Avtomatik chiqishlar — {state(s['natural_on'])}\n"
                     f"🧠 Xotira — {state(s['memory_on'])}\n"
                     f"🤖 Guruh AI — {state(self.ns['ai_group_active'](cid))}\n"
                     +("" if can_read else "Oddiy xabarlarni ko‘rish uchun botga admin huquqi kerak.\n")
                     +"\nAvtomatik chiqishlar uchun AI va xotira yoqilgan bo‘lishi kerak. "
-                    "Bir kunda ko‘pi bilan 1 ta avtomatik efir, 1 ta mem va 3 ta luqma. "
+                    "Bir kunda ko‘pi bilan bittadan FM, TV, mem va stiker taklifi, 3 ta luqma. "
                     "Efir va mem uchun ajratilgan suhbat parchalari kun oxirida tozalanadi.\n\n"
-                    "Admin buyruqlari\n/fm 21:00 yoki /fm on / off\n/mem on / off\n"
+                    "Yangi imkoniyatlar — /veritas\nAdmin buyruqlari\n/tv 20:00 yoki /tv off\n/tashabbus on / off\n/fm 21:00 yoki /fm on / off\n/mem on / off\n"
                     "*aisuhbat on / off — barcha avtomatik chiqishlar\n\n"+HELP)
         if kind not in ("fm","meme"):
             return None
@@ -269,11 +278,18 @@ class Social:
             return "Avtomatik chiqishlarni guruhda sozlang. Sinov uchun mavzu yozing. Masalan, /fm Kitobxonlar tongi"
         if msg.sender_chat or not await self.ns["can_manage"](bot,cid,uid):
             return "Bu sozlamani faqat guruh boshqaruvchisi o‘z profili orqali o‘zgartira oladi."
-        self.room(cid)
+        current_room = self.room(cid)
         if set_time:
             h,m = map(int,value.split(":"))
             if h>23 or m>59:
                 return "Vaqtni 00:00 dan 23:59 gacha kiriting. Masalan, /fm 20:30"
+        if kind=="fm" and value!="off":
+            world = self.studio.life.world
+            tv = world.room(cid)
+            minute = h*60+m if set_time else current_room["minute"]
+            if tv["tv"] and world.fm_conflict({"minute":minute,"fm":True},tv["minute"]):
+                return "Veritas FM va TV orasida kamida 30 daqiqa bo‘lsin. Boshqa vaqt tanlang."
+        if set_time:
             self.sql("UPDATE social_room SET minute=?,fm=1 WHERE cid=?",(h*60+m,cid))
             return f"📻 Veritas FM efir vaqti — {h:02d}:{m:02d} (Toshkent)."
         self.sql(f"UPDATE social_room SET {kind}=? WHERE cid=?",(int(value=="on"),cid))
@@ -285,6 +301,8 @@ class Social:
         if not self.ns["ai_group_active"](cid):
             return False
         if automatic:
+            if kind=="join" and not self.studio.life.enabled(cid):
+                return False
             s = self.ns["v11_setting"](cid)
             r = self.room(cid)
             if (not s["memory_on"] or not s["natural_on"] or self.now()<r["quiet"]
@@ -353,6 +371,8 @@ class Social:
         if not current():
             return
         rules = DATA_RULES+RULES[kind]
+        if kind=="join":
+            rules += " "+self.studio.life.mood(cid,topic)[1]
         if not auto:
             rules += " So‘rovda bitta mavzu bo‘lsa ham shu mavzuda ijodiy javob tayyorlang."
         answer = await self.studio.media.answer(rules,
@@ -421,6 +441,11 @@ class Social:
         return True
 
     def observe(self,msg,uid,ctx):
+        self._observe(msg,uid,ctx)
+        if uid>0 and hasattr(self.studio,'life') and self.ns['ai_group_active'](msg.chat.id):
+            self.studio.life.observe(msg,uid,ctx)
+
+    def _observe(self,msg,uid,ctx):
         cid,topic = msg.chat.id,topic_of(msg)
         text = (msg.text or "").strip()
         if (not text or text.startswith(("/","*","#")) or msg.forward_origin or msg.is_automatic_forward

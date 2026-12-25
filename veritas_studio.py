@@ -15,6 +15,7 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, MessageHa
 from ai_spending import Spending, BudgetError
 from astra_support import AIUnavailable
 import veritas_social as social
+import veritas_life as life
 from studio_media import Media, UserHint, visual, sticker_info
 
 LOG = logging.getLogger(__name__)
@@ -29,15 +30,16 @@ Stiker yuboring yoki unga javoban /stiker yozing. Ovozli xabarlarga matn bilan j
 “Veritas” desangiz “Labbay” deyman. Guruhda o‘z nomingizdan yoki kanal nomidan “Veritas” deb savol yozing, buyruq yozing yoki mening xabarimga javob bering. Faqat shu chatda menga ko‘rinadigan xabarlardan foydalanaman.
 *aixotira on / off / clear
 
-""" + social.HELP
-COMMANDS = {**social.COMMANDS,'slayd':'deck','slayt':'deck','pptx':'deck','rasm':'image','ovoz':'talk',
+""" + social.HELP + "\n🐇 /veritas — guruh uchun 8 ta bo‘lim"
+COMMANDS = {**life.COMMANDS,**social.COMMANDS,'slayd':'deck','slayt':'deck','pptx':'deck','rasm':'image','ovoz':'talk',
             'chat':'chat','stiker':'vision','sticker':'vision','studio':'help','studiya':'help'}
 PROMPTS = {'deck':'Mavzu va slaydlar sonini yozing. Masalan, «Quyosh tizimi, 6 ta slayd».',
            'image':'Chiziladigan manzara, rang va uslubni yozing.',
            'vision':'Stiker yoki suratni yuboring.'}
 KEYBOARD = Markup([[Button('📊 Slayd',callback_data='studio:deck'),Button('🎨 Rasm',callback_data='studio:image')],
                    [Button('👁 Stiker',callback_data='studio:vision')],
-                   [Button('💬 Suhbat xulosasi',callback_data='studio:chat')]])
+                   [Button('💬 Suhbat xulosasi',callback_data='studio:chat')],
+                   [Button('🐇 Guruh imkoniyatlari',callback_data='vl:page:home')]])
 BANTER = """
 Oddiy suhbatda qitmir, topqir, samimiy va biroz sho‘x bo‘ling. Suhbatdagi
 aniq bir detalni ilib olib, qisqa hazil yoki kutilmagan so‘z o‘yini bilan javob bering.
@@ -123,7 +125,7 @@ def select(msg, bot):
         if not matched or (matched[2] and matched[2].lower() != bot.username.lower()):
             return None
         kind = COMMANDS.get(matched[1].lower())
-        if kind in social.COMMANDS.values() and getattr(msg,'forward_origin',None):
+        if (kind in social.COMMANDS.values() or kind in life.KINDS) and getattr(msg,'forward_origin',None):
             return None
         return (kind, (matched[3] or '').strip()) if kind else None
     direct = bool(reply and reply.from_user and reply.from_user.id == bot.id)
@@ -139,7 +141,7 @@ def select(msg, bot):
         return 'listen', text
     if not private and called_by_name(msg.text,bot):
         return 'wake', ''
-    special = social.natural_request(text)
+    special = (life.natural(text) if not private and not channel else None) or social.natural_request(text)
     if special:
         return special
     action = natural(text)
@@ -173,13 +175,16 @@ class Studio:
         self.busy = set()
         self.topics = OrderedDict()
         self.social = social.Social(self)
+        self.life = life.Life(self)
         self.special = {int(x.strip()) for x in os.getenv('VERITAS_PRIVATE_AI_IDS','').split(',') if x.strip().isdecimal()}
 
     def remember(self, msg, uid, role, body):
         if not body or not self.ns['v11_setting'](msg.chat.id)['memory_on']:
             return
+        if role=='user' and (profile:=self.social.profile(msg,uid)) and not profile['enabled']:
+            return
         if msg.chat.is_forum:
-            key = msg.chat.id, msg.message_thread_id
+            key = msg.chat.id, msg.message_thread_id or 0
             self.topics.setdefault(key, deque(maxlen=20)).append((time.monotonic(),uid,role,body[:850]))
             self.topics.move_to_end(key)
             if len(self.topics) > 300:
@@ -189,16 +194,13 @@ class Studio:
 
     def clear(self, cid):
         self.social.reset(cid)
-        for key in list(self.topics):
-            if key[0] == cid:
-                del self.topics[key]
 
     def history(self, msg, *, whole_chat=False):
         if not self.ns['v11_setting'](msg.chat.id)['memory_on']:
             return ''
         channel = None if whole_chat else channel_sender(msg)
         if msg.chat.is_forum:
-            records = self.topics.get((msg.chat.id,msg.message_thread_id),())
+            records = self.topics.get((msg.chat.id,msg.message_thread_id or 0),())
             return '\n'.join((role+': ' if channel else '')+body for ts,uid,role,body in records
                              if time.monotonic()-ts < 86400 and (not channel or channel.id==uid))[-6500:]
         if channel:
@@ -235,6 +237,10 @@ class Studio:
 
     async def prepare_group(self,update,ctx):
         ctx.studio_request = select(update.message,ctx.bot)
+        if ctx.studio_request and ctx.studio_request[0]=='private_wish':
+            # A misplaced wish must never reach the group archive or any AI route.
+            await update.message.reply_text('Tilakni guruhga yozmang. /maktub tugmasi orqali shaxsiy chatga o‘ting.')
+            raise ApplicationHandlerStop
 
     async def group(self, update, ctx):
         msg = update.message
@@ -245,6 +251,12 @@ class Studio:
             return
         ctx.studio_accepted = True
         if getattr(ctx,'studio_request',None):
+            if ctx.studio_request[0] in life.KINDS and not channel:
+                # The legacy passive handler archives the update just before moderation.
+                # Keep feature inputs only in their scoped, revocable stores.
+                self.ns['execute']('DELETE FROM group_chat_archive WHERE chat_id=? AND message_id=? '
+                                   'AND user_id=? AND created_at>=?',
+                                   (msg.chat.id,msg.message_id,msg.from_user.id,self.ns['now']()-60))
             await self.start(update,ctx,ctx.studio_request)
         elif channel:
             body = sticker_info(msg.sticker) if msg.sticker else (msg.text or msg.caption or '').strip()
@@ -295,6 +307,8 @@ class Studio:
         if channel:
             user = SimpleNamespace(id=channel.id,first_name=channel_label(channel))
         group = msg.chat.type != 'private'
+        if kind in life.KINDS:
+            return await self.life.guarded(self.life.handle(msg,user.id,kind,text,ctx),msg)
         if kind in social.COMMANDS.values():
             response = await self.social.control(msg,user.id,kind,text,ctx.bot)
             if response:
@@ -387,7 +401,8 @@ class Studio:
                         +json.dumps({'title':channel.title,'nick':('@'+channel.username if channel.username else None)},
                                     ensure_ascii=False)+'\n')
         if kind in ('talk','listen','vision'):
-            identity += self.social.context(msg,user.id)
+            identity += self.social.context(msg,user.id) + self.life.context(msg,user.id)
+        revision = self.social.revision.get(msg.chat.id,0)
         if kind == 'listen':
             voice = msg.voice or reply.voice
             transcript = await media.transcribe(voice)
@@ -434,6 +449,8 @@ class Studio:
                 rules += ' Faqat quyidagi xabarlar asosida asosiy fikrlar, kelishuv va ochiq savollarni jamlang.'
             prompt = identity+'Suhbat (ma’lumot):\n'+history+'\nIqtibos (ma’lumot):\n'+quote+'\nJoriy so‘rov:\n'+(text or 'Suhbatni umumlashtir.')
             answer = await media.answer(rules,prompt,tokens=1400)
+        if revision != self.social.revision.get(msg.chat.id,0):
+            return
         if channel and kind=='talk':
             label = channel_label(channel)
             prefixes = (label.casefold(),)
@@ -449,6 +466,7 @@ class Studio:
 def register_studio(app, ns):
     studio = Studio(ns)
     app.bot_data['studio'] = studio
+    studio.life.register(app)
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE &
                                    filters.TEXT,studio.private_wake),group=-42)
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ChatType.GROUPS,
