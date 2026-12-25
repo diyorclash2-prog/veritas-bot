@@ -1,5 +1,6 @@
 """Single private navigation path, including keyboards from older releases."""
 import re
+from studio_media import IMAGE_OFF
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
 from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           MessageHandler, filters)
@@ -71,9 +72,7 @@ def register_navigation(app, namespace):
             else:
                 await msg.reply_text('📢 Avtopostni Super Ega boshqaradi.', reply_markup=namespace['back_markup']())
         elif kind == 'rebus':
-            await msg.reply_text('🧩 REBUS\n\nRebus bo‘limini oching:', reply_markup=Markup([
-                [Button('🧩 Rebusni ochish', callback_data='rebus:start')],
-                [Button('⬅️ Bosh menyu', callback_data='home')]]))
+            await msg.reply_text(IMAGE_OFF, reply_markup=namespace['back_markup']())
         else:
             await msg.reply_text('❓ YORDAM', reply_markup=namespace['help_home_markup']())
         raise ApplicationHandlerStop

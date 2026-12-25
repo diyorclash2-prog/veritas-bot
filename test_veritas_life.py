@@ -10,7 +10,8 @@ from telegram import Update
 from telegram.ext import ExtBot
 
 import test_veritas_social as base
-from veritas_life import Life, natural, panel, promise_time
+from studio_media import IMAGE_OFF
+from veritas_life import PAGES, Life, natural, panel, promise_time
 from veritas_social import TZ
 
 
@@ -178,17 +179,31 @@ class LifeIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(msgs[0]["disable_notification"])
         self.assertEqual(self.social.room(-789)["joins"], 1)
 
-    async def test_approved_gag_prompt_and_no_repeat(self):
+    async def test_no_sticker_suggestions_even_for_consented_members(self):
         await self.post("/xotira on")
+        self.social.room(-789)
+        self.m.execute("UPDATE social_room SET meme=1 WHERE cid=-789")
         await self.discussion(3)
         await self.post("Bir bobdan keyin tong otdi 😂")
-        await asyncio.sleep(0.01)
-        self.assertTrue(any("zo‘r stiker" in s for s in self.texts()))
+        self.assertFalse(any("stiker" in s.casefold() for s in self.texts()))
         self.assertFalse(self.life.quotes(-789, 0))
-        self.assertFalse(self.api.image.called)
-        await self.post("Bir bobdan keyin tong otdi 😂")
-        await asyncio.sleep(0.01)
-        self.assertEqual(sum("zo‘r stiker" in s for s in self.texts()), 1)
+        self.assertFalse(self.life.comic.panels)
+        self.api.image.assert_not_called()
+        self.api.answer.assert_not_called()
+
+    async def test_retired_image_buttons_and_commands(self):
+        self.assertNotRegex(" ".join(PAGES.values()), r"/(?:gerb|bayroq|portret|avatar|komiks|memstiker)")
+        for name in ("comic", "meme", "sticker"):
+            await self.click(f"vc:{name}:abcdefghijklmn")
+            answer = self.calls("answerCallbackQuery")[-1]
+            self.assertEqual(answer["text"], IMAGE_OFF)
+            self.assertTrue(answer["show_alert"])
+        for command in ("/komiks Bir bob", "/memstiker Salom", "Veritas, shu gapni stiker qil"):
+            await self.post(command)
+            self.assertEqual(self.texts()[-1], IMAGE_OFF)
+        self.assertFalse(self.life.comic.panels)
+        self.api.image.assert_not_called()
+        self.api.answer.assert_not_called()
 
     def test_natural_and_future_dates(self):
         for phrase, kind in [

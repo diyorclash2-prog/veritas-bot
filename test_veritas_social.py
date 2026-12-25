@@ -1,6 +1,5 @@
 import asyncio
 from datetime import datetime
-import json
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -8,10 +7,9 @@ from unittest.mock import AsyncMock, patch
 from telegram import Update
 
 import test_bot_navigation_learning as existing
-from veritas_social import Social, TZ, meme_prompt, unsafe
+from studio_media import IMAGE_OFF, UserHint
+from veritas_social import Social, TZ, unsafe
 
-MEME = json.dumps({"top":"Bitta bob o‘qiyman","bottom":"Tong ham o‘qib bo‘ldi",
-                   "scene":"Quyon yonida uxlab qolgan budilnik, derazadan quyosh qarayapti."})
 FM = "Efirda Veritas FM. Reja bir bob edi, tong ham kitobxon bo‘lib ketdi. Kim qancha o‘qidi?"
 CHAT = ["Bitta bob o‘qiyman deb kitob ochdim", "Soat nechchi bo‘lgan ekan",
         "Choy ham sovib qolibdi", "Tong ham kutib o‘tirmadi",
@@ -117,40 +115,44 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         await self.post('/fm 18:23')
         await self.post('/mem off',-34)
         self.assertEqual(self.social.room(-789)['minute'],1260)
-        self.assertTrue(self.social.room(-789)['meme'])
+        self.assertEqual(self.calls("sendMessage")[-1]["text"], IMAGE_OFF)
         await self.post('/fm 26:19',101)
         self.assertIn("23:59",self.calls('sendMessage')[-1]['text'])
         await self.post('*fm 19:13',101)
-        await self.post('/mem off',101)
+        await self.post('/mem on',101)
+        self.assertEqual(self.calls("sendMessage")[-1]["text"], IMAGE_OFF)
+        self.assertFalse(self.social.permitted(-789, "meme", True))
         await self.post('/ijtimoiy')
         reply=self.calls('sendMessage')[-1]['text']
         self.assertIn('19:13',reply)
-        self.assertIn('Avtomem — o‘chiq',reply)
+        self.assertNotIn("Avtomem",reply)
+        self.assertNotIn("/mem",reply)
         await self.post('/fm@other_bot 11:34',101)
         self.assertEqual(self.social.room(-789)['minute'],19*60+13)
         self.api.answer.assert_not_called()
 
-    async def test_meme_and_join_deduplication(self):
-        self.api.answer.return_value=MEME
+    async def test_legacy_meme_setting_is_ignored_and_text_joins_remain_limited(self):
+        self.social.room(-789)
+        self.m.execute("UPDATE social_room SET meme=1 WHERE cid=-789")
         await self.discussion(3)
         await self.post('Ana endi yaxshi kuldik 😂',-67)
-        await self.post('Kitobga budilnik qo‘yaylik 😂',-68)
-        self.api.image.assert_awaited_once()
-        self.assertIn("Bitta bob",self.api.image.await_args.args[0])
-        self.assertEqual(len(self.calls('sendPhoto')),1)
-        self.assertNotIn("channel",self.api.answer.await_args.args[1])
-        self.assertNotIn("Synthetic",self.api.answer.await_args.args[1])
-        self.time+=2000
-        await self.discussion(3)
-        await self.post('Ana endi yaxshi kuldik 😂',-67)
-        await self.post('Kitobga budilnik qo‘yaylik 😂',-68)
-        self.api.image.assert_awaited_once()
+        msg = await self.post('Kitobga budilnik qo‘yaylik 😂',-68)
+        self.assertFalse(self.social.schedule(self.ctx,-789,0,"meme",[]))
+        await self.social.produce(self.app.bot,-789,0,"meme",[],lambda: True)
+        with self.assertRaisesRegex(UserHint, "Rasm"):
+            await self.social.manual(msg,self.app.bot,"meme","Mavzu")
+        self.assertFalse(self.social.room(-789)["meme_day"])
+        self.assertFalse(self.calls("sendPhoto"))
+        self.api.answer.assert_not_called()
+        self.api.image.assert_not_called()
         self.api.answer.return_value="Choy ham oxirgi bobga yetibdi."
         for _ in range(4):
             self.time+=2000
             await self.discussion(users=(201,202,203))
         self.assertEqual(len(self.calls('sendMessage')),3)
         self.assertTrue(all(c['disable_notification'] for c in self.calls('sendMessage')))
+        self.assertNotIn("Synthetic",self.api.answer.await_args.args[1])
+        self.api.image.assert_not_called()
 
     async def test_optout_lock_sensitive_and_moderation(self):
         await self.post('/xarakter off',202)
@@ -177,16 +179,17 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         async def wait(*args,**kwargs):
             first.set()
             await release.wait()
-            return MEME
+            return FM
         self.api.answer.side_effect=wait
-        await self.discussion(3)
-        await self.post("Tong otibdi 😂",202)
-        await self.post("Kitob ham uyg‘onibdi 😂",203,wait=False)
+        await self.discussion()
+        self.time+=1800
+        await self.social.tick(self.ctx)
         await asyncio.wait_for(first.wait(),1)
         await self.post('*aixotira clear',101,wait=False)
         release.set()
         await self.settle()
         self.assertFalse(self.m.one('SELECT 1 FROM social_line'))
+        self.assertFalse(any(FM in m["text"] for m in self.calls("sendMessage")))
         self.api.image.assert_not_called()
 
     async def test_profiles_scoped_and_used_in_chat(self):
@@ -212,24 +215,23 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         self.assertIn('xotira o‘chiq',self.calls('sendMessage')[-1]['text'])
 
     async def test_manual_requests_and_private_history(self):
-        await self.send('/xarakter Ali | kino | qitmir')
-        await self.send('/ovoz Bugun nima gap')
-        await self.settle()
+        await self.post('/xarakter Ali | kino | qitmir')
+        await self.post('Veritas, Bugun nima gap')
         self.assertIn('Ali',self.api.answer.await_args.args[1])
         self.m.AI_RATE_CACHE.clear()
         await self.send('/fm Bugun hamma choy ichib kitob o‘qidi')
         await self.settle()
         self.assertNotIn('Ali',self.api.answer.await_args.args[1])
         self.assertFalse(self.calls('sendVoice'))
-        self.api.answer.return_value=MEME
+        self.api.answer.reset_mock()
         await self.post("Veritas, mem qil",quoted='Bir bob deb tong ottirdim')
-        self.api.image.assert_awaited_once()
-        self.assertEqual(len(self.calls('sendPhoto')),1)
-        self.assertIn('tong ottirdim',self.api.answer.await_args.args[1])
         await self.post('/mem Kitob',203)
-        self.api.image.assert_awaited_once()
         await self.post('/mem Kitob',204,cid=-990)
-        self.api.image.assert_awaited_once()
+        await self.send('/meme Kitob')
+        self.assertTrue(all(m['text']==IMAGE_OFF for m in self.calls('sendMessage')[-4:]))
+        self.assertFalse(self.calls('sendPhoto'))
+        self.api.answer.assert_not_called()
+        self.api.image.assert_not_called()
 
     async def test_skip_and_speech_failure(self):
         self.api.answer.return_value='SKIP'
@@ -242,10 +244,7 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Matnli efir',self.calls("sendMessage")[-1]['text'])
         self.assertFalse(self.calls("sendVoice"))
 
-    def test_meme_validation(self):
-        self.assertIsNone(meme_prompt('bad'))
-        self.assertIsNone(meme_prompt('{"scene":42}'))
-        self.assertIsNone(meme_prompt('[]'))
+    def test_sensitive_data_filter(self):
         self.assertTrue(unsafe("telegram.me/someone"))
         self.assertTrue(unsafe("Qo‘ng‘iroq +998 99 000 00 00"))
 
@@ -258,15 +257,16 @@ class VeritasSocial(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.m.one("SELECT 1 FROM social_profile WHERE uid=202"))
         self.assertFalse(self.m.one("SELECT 1 FROM social_line WHERE uid=202"))
 
-    async def test_group_fm_and_meme_independent_cooldowns(self):
+    async def test_group_fm_does_not_reenable_meme(self):
         await self.discussion()
         await self.post("Veritas FM")
         self.m.AI_RATE_CACHE.clear()
-        self.api.answer.return_value=MEME
         await self.post("/mem@offline_bot Dushanba va budilnik")
         self.assertFalse(self.calls("sendVoice"))
         self.assertTrue(any("Matnli efir" in m["text"] for m in self.calls("sendMessage")))
-        self.assertEqual(len(self.calls("sendPhoto")),1)
+        self.assertFalse(self.calls("sendPhoto"))
+        self.assertEqual(self.calls("sendMessage")[-1]["text"],IMAGE_OFF)
+        self.api.answer.assert_awaited_once()
 
     async def test_profile_and_memory_off_cancel_private_learning(self):
         await self.send("Veritas, meni Nodir deb chaqir")

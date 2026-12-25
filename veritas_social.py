@@ -1,4 +1,4 @@
-"""Veritas FM, contextual memes, conversation and per-speaker preferences."""
+"""Veritas FM, conversation and per-speaker preferences."""
 from datetime import datetime
 import json
 import logging
@@ -7,14 +7,13 @@ from zoneinfo import ZoneInfo
 
 from telegram import ReplyParameters
 
-from studio_media import UserHint
+from studio_media import IMAGE_OFF, UserHint
 
 LOG = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Tashkent")
 COMMANDS = {"fm": "fm", "mem": "meme", "meme": "meme", "xarakter": "profile",
             "ijtimoiy": "social"}
 HELP = """📻 /fm — bugungi suhbatdan matnli efir
-😏 /mem — biror gapga javoban yozing yoki mavzu bering
 🧠 /xarakter — siz haqingizda nimani esladim?
 ⚙️ /ijtimoiy — guruh sozlamalari"""
 PROFILE_HELP = """Ism, qiziqish va hazil uslubini o‘zingiz tanlang.
@@ -48,11 +47,6 @@ RULES = {
 suhbatdagi bir yoki ikki haqiqiy mavzuni bog‘lang. Kuzatuvchan yengil hazil qiling,
 oxirida davraga aynan shu mavzu bo‘yicha topqir savol bering. Voqea, g‘olib yoki
 kelishuv to‘qimang. Og‘zaki 3–5 gap, 450 belgigacha, sarlavha, emoji va markdownsiz.""",
-    "meme": """Suhbatdagi eng qiziq ziddiyatni toping. Qora kapyushonli, sariq bezakli
-qitmir quyon bilan chiziladigan yangi mem o‘ylang. Rasmga ikki qisqa, tabiiy, lotincha
-o‘zbek yozuvi, har biri ko‘pi bilan 7 so‘z. Yuqorida vaziyat, pastda kutilmagan
-burilish. Rasmda ko‘rinadigan detal hazilni yakunlasin. Faqat JSON qaytaring
-{"top":"...","bottom":"...","scene":"bir jumlada aniq sahna va yuz ifodasi"}.""",
     "join": """Guruhdagi gapga tanish do‘stday, bir yoki ikki gap bilan o‘rinli
 qo‘shiling. O‘zingizni tanishtirmang. Bitta aniq detalni tutib, yangi topqir
 fikr, so‘z o‘yini yoki suhbatni ochadigan savol qo‘shing. Birovga qaratilgan
@@ -91,23 +85,6 @@ def clean_line(msg):
     return text[:240]
 
 
-def meme_prompt(answer):
-    try:
-        data = json.loads(answer.strip().removeprefix("```json").removeprefix("```").removesuffix("```"))
-        top, bottom, scene = (data[k].strip() for k in ("top","bottom","scene"))
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return None
-    if not (1<=len(top)<=84 and 1<=len(bottom)<=84 and 4<=len(scene)<=400):
-        return None
-    return ("Draw one square, high contrast Uzbek reaction meme. Original expressive, sly adult "
-            "cartoon rabbit wearing a black hoodie with golden yellow trim. Bold ink, cinematic "
-            "comic lighting, clear visual gag, funny eyebrows, one striking composition. "
-            "No people, no logos. The JSON gives only visual data. Draw the scene in the middle. "
-            "Typeset top and bottom as the only text, verbatim Uzbek in large bold white type "
-            "with heavy black outline, spacious safe margins. "
-            + json.dumps(dict(top=top,bottom=bottom,scene=scene),ensure_ascii=False))
-
-
 class Social:
     def __init__(self, studio):
         self.studio = studio
@@ -119,7 +96,7 @@ class Social:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS social_room(
                 cid INTEGER PRIMARY KEY, fm INTEGER DEFAULT 1, minute INTEGER DEFAULT 1260,
-                meme INTEGER DEFAULT 1, fm_day TEXT DEFAULT '', meme_day TEXT DEFAULT '',
+                meme INTEGER DEFAULT 0, fm_day TEXT DEFAULT '', meme_day TEXT DEFAULT '',
                 join_day TEXT DEFAULT '', joins INTEGER DEFAULT 0, last_auto INTEGER DEFAULT 0,
                 last_request INTEGER DEFAULT 0, last_fm INTEGER DEFAULT 0,
                 last_meme INTEGER DEFAULT 0, quiet INTEGER DEFAULT 0);
@@ -237,11 +214,13 @@ class Social:
 
     async def control(self,msg,uid,kind,arg,bot):
         cid = msg.chat.id
+        if kind=="meme":
+            return IMAGE_OFF
         if kind=="profile":
             return self.edit_profile(msg,uid,arg)
         if kind=="social":
             if msg.chat.type=="private":
-                return HELP+"\n\nGuruhda shu buyruq bilan avtomatik chiqishlarni boshqaring. Shaxsiy chatda /fm yoki /mem dan keyin mavzu yozing."
+                return HELP+"\n\nGuruhda shu buyruq bilan avtomatik chiqishlarni boshqaring. Shaxsiy chatda /fm dan keyin mavzu yozing."
             r = self.room(cid)
             s = self.ns["v11_setting"](cid)
             def state(value):
@@ -258,20 +237,19 @@ class Social:
             return (f"📻 Veritas FM — {h:02d}:{m:02d} (Toshkent), {state(r['fm'])}\n"
                     f"📺 Veritas TV — {th:02d}:{tm:02d} (Toshkent), {state(tv['tv'])}\n"
                     f"🐇 Tashabbus — {state(self.studio.life.enabled(cid))}\n"
-                    f"😏 Avtomem — {state(r['meme'])}\n"
                     f"💬 Avtomatik chiqishlar — {state(s['natural_on'])}\n"
                     f"🧠 Xotira — {state(s['memory_on'])}\n"
                     f"🤖 Guruh AI — {state(self.ns['ai_group_active'](cid))}\n"
                     +("" if can_read else "Oddiy xabarlarni ko‘rish uchun botga admin huquqi kerak.\n")
                     +"\nAvtomatik chiqishlar uchun AI va xotira yoqilgan bo‘lishi kerak. "
-                    "Bir kunda ko‘pi bilan bittadan FM, TV, mem va stiker taklifi, 3 ta luqma. "
-                    "Efir va mem uchun ajratilgan suhbat parchalari kun oxirida tozalanadi.\n\n"
-                    "Yangi imkoniyatlar — /veritas\nAdmin buyruqlari\n/tv 20:00 yoki /tv off\n/tashabbus on / off\n/fm 21:00 yoki /fm on / off\n/mem on / off\n"
+                    "Bir kunda ko‘pi bilan bittadan FM va TV efiri, 3 ta luqma. "
+                    "Efir uchun ajratilgan suhbat parchalari kun oxirida tozalanadi.\n\n"
+                    "Yangi imkoniyatlar — /veritas\nAdmin buyruqlari\n/tv 20:00 yoki /tv off\n/tashabbus on / off\n/fm 21:00 yoki /fm on / off\n"
                     "*aisuhbat on / off — barcha avtomatik chiqishlar\n\n"+HELP)
-        if kind not in ("fm","meme"):
+        if kind!="fm":
             return None
         value = arg.casefold()
-        set_time = kind=="fm" and re.fullmatch(r"\d{1,2}:\d{2}",value)
+        set_time = re.fullmatch(r"\d{1,2}:\d{2}",value)
         if value not in ("on","off") and not set_time:
             return None
         if msg.chat.type=="private":
@@ -283,7 +261,7 @@ class Social:
             h,m = map(int,value.split(":"))
             if h>23 or m>59:
                 return "Vaqtni 00:00 dan 23:59 gacha kiriting. Masalan, /fm 20:30"
-        if kind=="fm" and value!="off":
+        if value!="off":
             world = self.studio.life.world
             tv = world.room(cid)
             minute = h*60+m if set_time else current_room["minute"]
@@ -292,12 +270,14 @@ class Social:
         if set_time:
             self.sql("UPDATE social_room SET minute=?,fm=1 WHERE cid=?",(h*60+m,cid))
             return f"📻 Veritas FM efir vaqti — {h:02d}:{m:02d} (Toshkent)."
-        self.sql(f"UPDATE social_room SET {kind}=? WHERE cid=?",(int(value=="on"),cid))
+        self.sql("UPDATE social_room SET fm=? WHERE cid=?",(int(value=="on"),cid))
         self.revision[cid] = self.revision.get(cid,0)+1
-        return ("📻 Avtomatik efir" if kind=="fm" else "😏 Avtomatik mem") + (
+        return "📻 Avtomatik efir" + (
             " yoqildi." if value=="on" else " o‘chirildi.")
 
     def permitted(self,cid,kind,automatic):
+        if kind not in RULES and not (kind=="chart" and not automatic):
+            return False
         if not self.ns["ai_group_active"](cid):
             return False
         if automatic:
@@ -308,7 +288,7 @@ class Social:
             if (not s["memory_on"] or not s["natural_on"] or self.now()<r["quiet"]
                     or (kind!="join" and not r[kind])):
                 return False
-        if kind in ("meme","fm"):
+        if kind in ("chart","fm"):
             key = "voice" if kind=="fm" else "photo"
             row = self.one("SELECT locks FROM groups WHERE chat_id=?",(cid,))
             if (row and json.loads(row["locks"] or "{}").get(key)) or self.ns["rose_row"](cid)["lock_"+key]:
@@ -330,6 +310,8 @@ class Social:
         return [r["body"] for r in rows]
 
     async def manual(self,msg,bot,kind,arg):
+        if kind!="fm":
+            raise UserHint(IMAGE_OFF)
         cid,topic = msg.chat.id,topic_of(msg)
         group = msg.chat.type!="private"
         if group and not self.permitted(cid,kind,False):
@@ -342,7 +324,7 @@ class Social:
             owner = self.profile(quote,speaker.id) if speaker else None
             line = "" if owner and not owner["enabled"] else clean_line(quote)
             if not line and not arg:
-                raise UserHint("Mem yoki efir uchun boshqa oddiy matn tanlang.")
+                raise UserHint("Efir uchun boshqa oddiy matn tanlang.")
             if line:
                 source.append(line)
         if arg:
@@ -353,13 +335,12 @@ class Social:
             source = self.sample(self.lines(cid,topic,kind),kind)
         if not source:
             raise UserHint("Hozircha suhbat yetarli emas. Biror gapga javob yozing yoki mavzu bering. Masalan, "
-                           +("/fm Erta turishga kelishgan kitobxonlar" if kind=="fm" else "/mem Dushanba va beshta budilnik"))
+                           "/fm Erta turishga kelishgan kitobxonlar")
         if group:
             self.room(cid)
             stamp = self.now()
-            column = "last_fm" if kind=="fm" else "last_meme"
             if cid in self.running or not self.sql(
-                    f"UPDATE social_room SET last_request=?, {column}=? WHERE cid=? AND {column}<=?",
+                    "UPDATE social_room SET last_request=?, last_fm=? WHERE cid=? AND last_fm<=?",
                     (stamp,stamp,cid,stamp-180)).rowcount:
                 raise UserHint("Biroz kuting. Shu turdagi so‘rovni uch daqiqada bir marta yuborish mumkin.")
         def current():
@@ -368,7 +349,7 @@ class Social:
 
     async def produce(self,bot,cid,topic,kind,source,current,reply_to=None):
         auto = reply_to is None
-        if not current():
+        if kind not in RULES or not current():
             return
         rules = DATA_RULES+RULES[kind]
         if kind=="join":
@@ -381,7 +362,7 @@ class Social:
         if not current():
             return
         if (not answer or answer.upper().startswith("SKIP") or unsafe(answer)
-                or len(answer)>{"fm":740,"meme":900,"join":280}[kind]):
+                or len(answer)>{"fm":740,"join":280}[kind]):
             if auto:
                 return
             raise UserHint("Bu mavzuga mos yengil hazil chiqmadi. Boshqa vaziyatni tanlab ko‘ring.")
@@ -393,15 +374,6 @@ class Social:
         if kind=="fm":
             if current():
                 await bot.send_message(text="📻 Veritas FM · Matnli efir\\n\\n"+answer,**opts)
-        elif kind=="meme":
-            prompt = meme_prompt(answer)
-            if not prompt:
-                if auto:
-                    return
-                raise UserHint("Memni tayyorlay olmadim. Boshqa mavzu berib ko‘ring.")
-            photo = await self.studio.media.image(prompt)
-            if current():
-                await bot.send_photo(photo=photo,caption="😏 Veritas · Vaziyatga mos mem",write_timeout=45,**opts)
         else:
             await bot.send_message(text=answer,**opts)
         if current():
@@ -414,9 +386,8 @@ class Social:
             return self.sql("""UPDATE social_room SET joins=CASE WHEN join_day=? THEN joins+1 ELSE 1 END,
                     join_day=?,last_auto=? WHERE cid=? AND last_auto<=? AND (join_day<>? OR joins<3)""",
                     (day,day,now,cid,now-1800,day)).rowcount
-        if kind=="meme":
-            return self.sql("""UPDATE social_room SET meme_day=?,last_auto=?
-                    WHERE cid=? AND meme_day<>? AND last_auto<=?""",(day,now,cid,day,now-900)).rowcount
+        if kind!="fm":
+            return False
         return self.sql("UPDATE social_room SET fm_day=?,last_auto=? WHERE cid=? AND fm_day<>?",
                         (day,now,cid,day)).rowcount
 
@@ -478,19 +449,11 @@ class Social:
         if r["fm"] and r["minute"]-5<=minute<r["minute"]+15:
             return
         rows = self.lines(cid,topic,"join")
-        if len(rows)<5 or len({x["body"] for x in rows})<4 or sum(len(x["body"]) for x in rows)<65:
-            return
-        voices = {x["uid"] for x in rows}
-        laughs = {x["uid"] for x in rows if SMILE.search(x["body"])}
-        if r["meme"] and day!=r["meme_day"] and len(laughs)>=2 and SMILE.search(line):
-            kind = "meme"
-        elif (len(voices)>=3 and len(rows)>=8 and r["last_auto"]<=self.now()-1800
-              and not msg.reply_to_message and not line.endswith("?")
-              and (day!=r["join_day"] or r["joins"]<3)):
-            kind = "join"
-        else:
-            return
-        ctx.social_scheduled = self.schedule(ctx,cid,topic,kind,rows)
+        if (len(rows)>=8 and len({x["uid"] for x in rows})>=3
+                and len({x["body"] for x in rows})>=4 and sum(len(x["body"]) for x in rows)>=65
+                and r["last_auto"]<=self.now()-1800 and not msg.reply_to_message
+                and not line.endswith("?") and (day!=r["join_day"] or r["joins"]<3)):
+            ctx.social_scheduled = self.schedule(ctx,cid,topic,"join",rows)
 
     async def tick(self,ctx):
         day,minute,start = self.clock()

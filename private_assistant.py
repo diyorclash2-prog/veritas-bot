@@ -17,6 +17,7 @@ from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler,
 
 from ai_spending import BudgetError, MeteredAPI, PRIVATE_SCOPE, Spending
 from astra_support import AIUnavailable, CHAT_ASTRA
+from studio_media import AUDIO_OFF, disabled_request
 from veritas_studio import BANTER
 from sakranum_files import create_presentation, create_project, create_word
 
@@ -24,6 +25,7 @@ MODEL = CHAT_ASTRA
 ASSISTANT_NAME = "Sakranum"
 LOG = logging.getLogger(__name__)
 RULES = f"""You are {ASSISTANT_NAME}, an AI assistant. Reply naturally in Uzbek or the user's language.
+Image generation and audio services are disabled. Do not offer or simulate them.
 Use {ASSISTANT_NAME} when identifying yourself or signing files, even if older messages use a former name.
 You are the private assistant in Diyor's Veritas-X Telegram bot. Veritas AI is the project's
 general assistant. The shared bot also offers group moderation and language learning.
@@ -96,7 +98,7 @@ def register_private_assistant(app, ns):
         ns['ensure_user'](update.effective_user)
         await update.message.reply_text(
             f'Salom! Men {ASSISTANT_NAME}, Veritas-X ichidagi shaxsiy AI yordamchingizman. '
-            'Bugun nima qilamiz? Slayd, rasm va suhbat xulosasi uchun /studio.', reply_markup=ReplyKeyboardRemove(),
+            'Bugun nima qilamiz? Slayd va suhbat xulosasi uchun /studio.', reply_markup=ReplyKeyboardRemove(),
         )
         raise ApplicationHandlerStop
 
@@ -107,6 +109,17 @@ def register_private_assistant(app, ns):
         if ns['STATE'].get(uid) or any(ctx.user_data.get(k)==msg.message_id for k in (
             'news_consumed_message_id','bayram_consumed_message_id','v9_consumed_message_id','owner_consumed_message_id','workflow_message_id')): return
         text = msg.text or msg.caption or 'Ushbu faylni tushuntirib bering.'
+        # Generic documents may contain audio without a Telegram audio MIME type.
+        doc = msg.document
+        if doc and ((doc.mime_type or '').lower().startswith('audio/') or
+                    PurePath(doc.file_name or '').suffix.lower() in {
+                        '.mp3', '.m4a', '.m4b', '.aac', '.ogg', '.oga', '.opus', '.wav', '.flac', '.wma'
+                    }):
+            await msg.reply_text(AUDIO_OFF)
+            raise ApplicationHandlerStop
+        if notice := disabled_request(text):
+            await msg.reply_text(notice)
+            raise ApplicationHandlerStop
         with closing(database.db()) as conn:
             rows = conn.execute('SELECT mid,question,answer FROM private_veritas_turns WHERE uid=? ORDER BY mid DESC LIMIT 10',(uid,)).fetchall()
         if not ns['v11_setting'](msg.chat.id)['memory_on']:

@@ -14,8 +14,8 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, MessageHa
 
 from ai_spending import BudgetError
 from astra_support import AIUnavailable
-from studio_media import UserHint
-from veritas_social import SMILE, TOPICS, TZ, clean_line, topic_of, unsafe
+from studio_media import IMAGE_OFF, UserHint
+from veritas_social import TOPICS, TZ, clean_line, topic_of, unsafe
 
 LOG = logging.getLogger(__name__)
 WORLD = dict(
@@ -63,10 +63,8 @@ Shaxsiy xotira ixtiyoriy. Buyruqlarni guruhda ishlating. Quyidan bo‘lim tanlan
 Qaydlar 30 kun saqlanadi. Eslatma guruhga Toshkent vaqti bilan keladi. Shaxsiy sirlarni yozmang.""",
     "comic": """🎭 Davramiz hazillari
 
-Biror kulgili gapga javoban /hazil yozing. Mem, stiker yoki komiksni faqat gap muallifi tanlaydi. «Tarixga yoz» uchun /xotira on kerak. Oxirgi 30 ta ibora 90 kungacha saqlanadi.
-/komiks Bir bob o‘qiyman deb tong ottirdim
-/memstiker Hali choyim sovimadi
-/lugat — saqlangan iboralar va stikerlar""",
+Biror kulgili gapga javoban /hazil yozing. Faqat muallif «Tarixga yoz» tugmasi bilan o‘z gapini lug‘atga qo‘sha oladi. Buning uchun /xotira on kerak. Oxirgi 30 ta ibora 90 kungacha saqlanadi.
+/lugat — saqlangan iboralar""",
     "tv": """📺 Veritas TV
 
 /tv — bugungi raqamlar va kulgili lavha
@@ -75,7 +73,7 @@ Biror kulgili gapga javoban /hazil yozing. Mem, stiker yoki komiksni faqat gap m
 Admin /tv 20:00 bilan vaqtni belgilaydi, /tv off bilan avtomatik efirni to‘xtatadi. Toshkent vaqti. Suhbat kam bo‘lsa, bot jim turadi.""",
     "analysis": """🔎 Meni qanday taniysan?
 
-/xotira on dan keyin bir muddat guruhda suhbatlashing. /tahlil orqali o‘z portretingizni ko‘ring. /avatar sizga mos rasm chizadi.
+/xotira on dan keyin bir muddat guruhda suhbatlashing. /tahlil orqali suhbat uslubingiz va ko‘p ishlatgan so‘zlaringizni ko‘ring.
 
 Bu ko‘ngilochar tavsif. Natija guruhga chiqadi.""",
     "debate": """⚖️ Aql jangi
@@ -93,7 +91,6 @@ Xatlar guruhga chiqmaydi. Vaqt Toshkent bo‘yicha. /maktub — tugmalarni qayta
 
 /dunyo — davramiz va haftalik unvonlar
 /afsona — guruh hikoyasi
-/gerb · /bayroq · /portret — guruhga mos rasmlar
 /lugat — davramizning o‘z iboralari""",
     "mood": """🐇 Veritasning kayfiyati
 
@@ -103,7 +100,7 @@ Xatlar guruhga chiqmaydi. Vaqt Toshkent bo‘yicha. /maktub — tugmalarni qayta
 Admin /tashabbus off bilan mustaqil suhbatni, *aisuhbat off bilan barcha avtomatik ijtimoiy chiqishlarni to‘xtatadi. /ijtimoiy orqali sozlamalarni ko‘ring.""",
 }
 SECTIONS = (
-    (("🧠 Xotira", "memory"), ("🎭 Mem va stiker", "comic")),
+    (("🧠 Xotira", "memory"), ("🎭 Guruh hazillari", "comic")),
     (("📺 Veritas TV", "tv"), ("🔎 Meni tahlil qil", "analysis")),
     (("⚖️ Aql jangi", "debate"), ("💌 Maktub", "kindness")),
     (("🌍 Guruh dunyosi", "world"), ("🐇 Kayfiyat", "mood")),
@@ -481,44 +478,12 @@ class Life:
         """Runs after moderation and the existing social scheduler."""
         if uid <= 0 or msg.sender_chat or not clean_line(msg) or msg.date.timestamp() < self.now() - 180:
             return
-        cid, topic = msg.chat.id, topic_of(msg)
-        settings = self.ns["v11_setting"](cid)
+        settings = self.ns["v11_setting"](msg.chat.id)
         if not settings["memory_on"]:
             return
         self.world.observe(msg, uid)
         if settings["natural_on"]:
             self.plans(msg, uid, ctx)
-        if (
-            not settings["natural_on"]
-            or getattr(ctx, "social_scheduled", False)
-            or not SMILE.search(msg.text)
-            or not self.consented(cid, topic, uid)
-            or not self.enabled(cid)
-            or cid in self.social.running
-        ):
-            return
-        day, minute, _ = self.social.clock()
-        room = self.social.room(cid)
-        if (
-            not room["meme"]
-            or day == room["meme_day"]
-            or not 540 <= minute < 1320
-            or room["quiet"] > self.now()
-            or room["last_auto"] > self.now() - 1800
-            or room["last_request"] > self.now() - 300
-            or not 10 <= len(msg.text) <= 180
-        ):
-            return
-        rows = self.social.lines(cid, topic, "join")
-        if len(rows) < 4 or len({r["uid"] for r in rows}) < 2:
-            return
-        self.sql("INSERT OR IGNORE INTO life_room(cid) VALUES(?)", (cid,))
-        if self.sql(
-            "UPDATE life_room SET suggested=? WHERE cid=? AND suggested<>? AND enabled=1", (day, cid, day)
-        ).rowcount:
-            self.sql("UPDATE social_room SET last_auto=? WHERE cid=?", (self.now(), cid))
-            ctx.social_scheduled = True
-            ctx.application.create_task(self.guarded(self.comic.suggest(msg, uid, ctx)))
 
     async def openers(self, ctx):
         day, minute, start = self.social.clock()
@@ -642,6 +607,8 @@ class Life:
     async def handle(self, msg, uid, kind, arg, ctx):
         cid = msg.chat.id
         group = msg.chat.type in ("group", "supergroup")
+        if kind in ("comic", "sticker", "avatar", "portrait", "crest", "flag"):
+            return await msg.reply_text(IMAGE_OFF)
         if kind == "life" or not group:
             body, markup = panel(group=group)
             return await msg.reply_text(body, reply_markup=markup)
@@ -669,7 +636,7 @@ class Life:
         if (
             not cancel
             and (msg.has_protected_content or getattr(msg.chat, "has_protected_content", False))
-            and kind in ("remember", "promise", "gag", "sticker", "comic", "argument", "debate")
+            and kind in ("remember", "promise", "gag", "argument", "debate")
         ):
             return await msg.reply_text("Himoyalangan xabarni bu yerda ishlatmayman.")
         if kind in ("memory", "remember", "promise"):
@@ -680,9 +647,6 @@ class Life:
         component = (
             self.world if kind in WORLD.values() else self.comic if kind in COMIC.values() else self.friends
         )
-        if kind in ("comic", "sticker", "avatar", "portrait", "crest", "flag"):
-            ctx.application.create_task(self.guarded(component.handle(msg, uid, kind, arg, ctx), msg))
-            return
         await component.handle(msg, uid, kind, arg, ctx)
 
     async def action(self, q, ctx):
@@ -733,11 +697,17 @@ class Life:
 
     async def callback(self, update, ctx):
         q = update.callback_query
+        # Retired buttons on older messages get a local alert even after restarts.
+        retired = re.match(r"vc:(?:meme|comic|sticker):", q.data or "")
         try:
-            await q.answer()
+            if retired:
+                await q.answer(IMAGE_OFF, show_alert=True)
+            else:
+                await q.answer()
         except TelegramError:
             pass
-        await self.guarded(self.action(q, ctx))
+        if not retired:
+            await self.guarded(self.action(q, ctx))
         raise ApplicationHandlerStop
 
     async def private(self, update, ctx):
