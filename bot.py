@@ -16,6 +16,7 @@ import urllib.error
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from bot_runtime import OrderedUpdates, FastTranslations, PrivateAnswers, TelegramRequest
+from group_directory import show_groups
 from astra_support import CHAT_ASTRA
 from studio_media import IMAGE_OFF, disabled_request
 from veritas_print import poster as poster_generate_sync, rebus as render_rebus
@@ -4638,23 +4639,10 @@ async def callback ( update,ctx ) :
         kb.append ( [InlineKeyboardButton ( "⬅️ Super Ega",callback_data="super" ) ,InlineKeyboardButton ( "🏠 Bosh menyu",callback_data="home" ) ])
         return await q.edit_message_text ( "\n\n".join ( lines ) ,reply_markup=InlineKeyboardMarkup ( kb ) )
 
-    if d.startswith ( "botgroups:" ) :
-        if not is_super ( u.id ): return
-        page=max ( 0,int ( d.split ( ":" ) [1] )  ) ; per=8; off=page*per
-        rows=all_ ( "SELECT chat_id,title,owner_id,created_at,demo_until,paid_until,free FROM groups ORDER BY created_at DESC,chat_id DESC LIMIT ? OFFSET ?", ( per,off ) )
-        total=one ( "SELECT COUNT ( *) n FROM groups" ) ["n"]
-        lines=[f"🏘 BOT ISHLAYOTGAN GURUHLAR\nJami: {total} | Sahifa: {page+1}\n"]
-        for i,r in enumerate ( rows,off+1 ) :
-            owner= ( f" | Ega ID: {r['owner_id']}" if r['owner_id'] else "")
-            lines.append ( f"{i}. {r['title'] or 'Nomsiz guruh'}\n🆔 {r['chat_id']}{owner}")
-        if not rows: lines.append ( "Guruh topilmadi.")
-        nav=[]
-        if page>0: nav.append ( InlineKeyboardButton ( "◀️",callback_data=f"botgroups:{page-1}" ) )
-        if off+per<total: nav.append ( InlineKeyboardButton ( "▶️",callback_data=f"botgroups:{page+1}" ) )
-        kb=[]
-        if nav: kb.append ( nav)
-        kb.append ( [InlineKeyboardButton ( "⬅️ Super Ega",callback_data="super" ) ,InlineKeyboardButton ( "🏠 Bosh menyu",callback_data="home" ) ])
-        return await q.edit_message_text ( "\n\n".join ( lines ) ,reply_markup=InlineKeyboardMarkup ( kb ) )
+    if d.startswith(("botgroups:", "botgroup:")):
+        if not q.message or q.message.chat.type != "private" or q.message.chat.id != u.id or not is_super(u.id):
+            return
+        return await show_groups(q, ctx.bot, one, all_)
 
     if d.startswith ( "cabs:" ) :
         if not is_super ( u.id ): return
